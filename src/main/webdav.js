@@ -1,0 +1,235 @@
+'use strict';
+/** TGDrive's own small WebDAV server, bound to 127.0.0.1 with a random
+ *  password each run. rclone mounts this as the Windows drive letter;
+ *  nothing on the network can reach it.
+ *
+ *  Implemented: OPTIONS, PROPFIND (depth 0/1), HEAD, GET (with Range),
+ *  PUT, DELETE (files go to the Recycle Bin), MKCOL, MOVE for files and
+ *  top-level folder renames.
+ *  Not implemented: LOCK/UNLOCK and PROPPATCH. rclone doesn't need them
+ *  for a mount, but apps that demand WebDAV locking should use TGDrive's
+ *  disk-cache upload mode, where rclone's VFS provides the local handle.
+ *  GET currently buffers a whole file from Telegram before answering;
+ *  large-file streaming is listed honestly in TESTING.md. */
+const http = require('node:http');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { safeRelPath } = require('../core/rules');
+
+const esc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+const href = (parts) => '/' + parts.filter(Boolean).map(encodeURIComponent).join('/');
+
+function propfindXml(items) {
+  const body = items.map((it) => `  <D:response>
+    <D:href>${esc(it.href)}${it.isDir && !it.href.endsWith('/') ? '/' : ''}</D:href>
+    <D:propstat><D:prop>
+      <D:displayname>${esc(it.name)}</D:displayname>
+      <D:resourcetype>${it.isDir ? '<D:collection/>' : ''}</D:resourcetype>
+      ${it.isDir ? '' : `<D:getcontentlength>${it.size || 0}</D:getcontentlength>`}
+      <D:getlastmodified>${new Date(it.mtimeMs || Date.now()).toUTCString()}</D:getlastmodified>
+      <D:creationdate>${new Date(it.mtimeMs || Date.now()).toISOString()}</D:creationdate>
+    </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>`).join('\n');
+  return `<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">\n${body}\n</D:multistatus>`;
+}
+
+class WebDavServer {
+  constructor({ drive, store, cacheDir }) {
+    this.drive = drive; this.store = store; this.cacheDir = cacheDir;
+    this.password = crypto.randomBytes(18).toString('base64url');
+    this.server = null; this.port = null;
+  }
+  get url() { return `http://127.0.0.1:${this.port}/`; }
+
+  async start() {
+    if (this.server) return this.url;
+    this.server = http.createServer((req, res) => this._handle(req, res).catch((e) => {
+      this.store.log('error', `Drive request failed (${req.method} ${req.url})`, e.message);
+      if (!res.headersSent) { res.writeHead(/rate-limit|429/.test(e.message) ? 429 : /403|refused/.test(e.message) ? 403 : 500, { 'Content-Type': 'text/plain' }); }
+      res.end(e.message);
+    }));
+    // Node's default request timeout is five minutes. A big copy can
+    // legitimately take longer than that to arrive, and killing it
+    // mid-PUT looks exactly like "the transfer never happens".
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 60000;
+    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    this.port = this.server.address().port;
+    return this.url;
+  }
+  async stop() { if (this.server) await new Promise((r) => this.server.close(r)); this.server = null; this.port = null; }
+
+  _auth(req) {
+    const h = req.headers.authorization || '';
+    if (!h.startsWith('Basic ')) return false;
+    const [u, p] = Buffer.from(h.slice(6), 'base64').toString('utf8').split(':');
+    const given = Buffer.from(p || ''), want = Buffer.from(this.password);
+    return u === 'tgdrive' && given.length === want.length && crypto.timingSafeEqual(given, want);
+  }
+  _parse(url) {
+    const parts = decodeURIComponent(new URL(url, 'http://x').pathname).split('/').filter(Boolean);
+    // Trailing slashes (rclone sends MKCOL /Test/) and double slashes
+    // vanish here; the empty rel that leaves behind is handled as
+    // "the collection itself", never fed to the path validator.
+    return { folderName: parts[0] || null, rel: parts.slice(1).join('/'), parts };
+  }
+
+  async _handle(req, res) {
+    if (!this._auth(req)) { res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="TGDrive"' }); return res.end(); }
+    let { folderName, rel } = this._parse(req.url);
+    const depth = req.headers.depth === '0' ? 0 : 1;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(200, { DAV: '1', Allow: 'OPTIONS,PROPFIND,GET,HEAD,PUT,DELETE,MKCOL,MOVE' }); return res.end();
+    }
+    if (req.method === 'PROPFIND') return this._propfind(req, res, folderName, rel, depth);
+
+    if (!folderName) { res.writeHead(405); return res.end(); }
+    let folder = this.drive.folderByName(folderName);
+
+    if (req.method === 'MKCOL') {
+      // The bug from Safi's log, exactly: rclone sent MKCOL /Test/ for
+      // a folder that already existed, the empty rel fell through to
+      // mkdir(), and safeRelPath('') said "Unsafe path." rclone then
+      // retried every two seconds and the copy never started. An
+      // existing collection is a success as far as a copy is
+      // concerned, so say so and let the files come.
+      if (!rel) {
+        if (folder) { res.writeHead(201); return res.end(); }
+        const root = await this.drive.rootFolder().catch(() => null);
+        if (root && this.drive.fileEntry(root, folderName)) { res.writeHead(409); return res.end(); }
+        await this.drive.createFolder(folderName); res.writeHead(201); return res.end();
+      }
+      if (!folder) { res.writeHead(409); return res.end(); }
+      if (this.drive.fileEntry(folder, rel)) { res.writeHead(409); return res.end(); }
+      this.drive.mkdir(folder, rel); res.writeHead(201); return res.end(); // idempotent
+    }
+
+    // One path segment that isn't a folder is a file on the drive
+    // itself (Z:\\photo.jpg). Those used to 404 here.
+    let targetRel = rel;
+    if (!folder && !rel) { folder = await this.drive.rootFolder(); targetRel = folderName; }
+    if (!folder) {
+      this.store.log('error', `Drive ${req.method} for a folder that isn't there: ${folderName}`, req.url);
+      res.writeHead(404); return res.end();
+    }
+    rel = targetRel;
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const entry = this.drive.fileEntry(folder, rel);
+      if (!entry) { res.writeHead(404); return res.end(); }
+      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': entry.size, 'Accept-Ranges': 'bytes', 'Last-Modified': new Date(entry.mtimeMs).toUTCString() }); return res.end(); }
+      const buf = await this.drive.readFile(folder, entry);
+      const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+      if (range && buf.length) {
+        const start = range[1] ? Number(range[1]) : 0;
+        const end = range[2] ? Math.min(Number(range[2]), buf.length - 1) : buf.length - 1;
+        res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': Math.max(0, end - start + 1), 'Accept-Ranges': 'bytes' });
+        return res.end(buf.subarray(start, end + 1));
+      }
+      res.writeHead(200, { 'Content-Length': buf.length, 'Accept-Ranges': 'bytes' }); return res.end(buf);
+    }
+
+    if (req.method === 'PUT') {
+      if (!rel || !safeRelPath(rel)) { res.writeHead(400); return res.end('That path is not a file TGDrive can store.'); }
+      if (this.drive.dirExists(folder, rel) && !this.drive.fileEntry(folder, rel)) { res.writeHead(409); return res.end('A folder already has that name.'); }
+      const total = Number(req.headers['content-length']) || 0;
+      // Visible from the first byte. Buffering the whole PUT before
+      // registering anything meant Transfers showed nothing for most
+      // of a big copy, even when the bytes were moving fine.
+      const transfer = this.drive.beginUploadTransfer(folder, rel, total);
+      this.store.log('upload', `Copy started: ${rel}${total ? ` (${total} bytes)` : ''}`, folder.isRoot ? 'TGDrive drive' : folder.name);
+      // Keep the real filename: it's what Telegram shows in the
+      // channel, and "put-<uuid>" told nobody anything.
+      const dir = path.join(this.cacheDir, `put-${crypto.randomUUID()}`);
+      await fsp.mkdir(dir, { recursive: true });
+      const tmp = path.join(dir, path.basename(rel));
+      try {
+        let received = 0;
+        await new Promise((resolve, reject) => {
+          const w = fs.createWriteStream(tmp);
+          req.on('data', (c) => { received += c.length; if (total) this.drive.transferProgress(transfer, Math.min(1, received / total) * 0.5); });
+          req.on('error', reject); req.on('aborted', () => reject(new Error('The copy was cancelled before it finished arriving.')));
+          w.on('error', reject); w.on('finish', resolve); req.pipe(w);
+        });
+        const existed = !!this.drive.fileEntry(folder, rel);
+        await this.drive.writeFile(folder, rel, tmp, { mtimeMs: req.headers['x-oc-mtime'] ? Number(req.headers['x-oc-mtime']) * 1000 : Date.now(), transfer });
+        res.writeHead(existed ? 204 : 201); return res.end();
+      } catch (e) {
+        this.drive.failTransfer(transfer, e.message);
+        throw e; // 500 to rclone, error in Transfers and the Log
+      } finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+    }
+
+    if (req.method === 'DELETE') {
+      if (!rel) { await this.drive.removeFromDrive(folder.id); res.writeHead(204); return res.end(); }
+      const done = await this.drive.deleteFile(folder, rel);
+      if (!done) {
+        if (!this.drive.dirExists(folder, rel)) { res.writeHead(404); return res.end(); }
+        const walk = (d) => { const { dirs, files } = this.drive.listDir(folder, d); return [...files, ...dirs.flatMap((x) => walk(d ? `${d}/${x}` : x))]; };
+        for (const f of walk(rel)) await this.drive.deleteFile(folder, f.relPath);
+        this.drive.rmdir(folder, rel);
+      }
+      res.writeHead(204); return res.end();
+    }
+
+    if (req.method === 'MOVE') {
+      const dest = this._parse(req.headers.destination || '');
+      if (!rel && dest.folderName && !dest.rel && !folder.isRoot) { await this.drive.renameFolder(folder.id, dest.folderName); res.writeHead(201); return res.end(); }
+      const entry = this.drive.fileEntry(folder, rel);
+      let destFolder = dest.folderName ? this.drive.folderByName(dest.folderName) : null;
+      let destRel = dest.rel;
+      if (!destFolder && dest.folderName && !dest.rel) { destFolder = await this.drive.rootFolder(); destRel = dest.folderName; }
+      if (!entry || !destFolder || !destRel) { res.writeHead(404); return res.end(); }
+      const dir = path.join(this.cacheDir, `move-${crypto.randomUUID()}`);
+      await fsp.mkdir(dir, { recursive: true });
+      const tmp = path.join(dir, path.basename(destRel));
+      await fsp.writeFile(tmp, await this.drive.readFile(folder, entry));
+      try { await this.drive.writeFile(destFolder, destRel, tmp, { mtimeMs: entry.mtimeMs }); }
+      finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+      await this.drive.deleteFile(folder, rel);
+      res.writeHead(201); return res.end();
+    }
+
+    res.writeHead(501, { 'Content-Type': 'text/plain' });
+    return res.end(`${req.method} is not implemented by TGDrive's WebDAV layer.`);
+  }
+
+  async _propfind(req, res, folderName, rel, depth) {
+    const send = (items) => { const xml = propfindXml(items); res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Length': Buffer.byteLength(xml) }); res.end(xml); };
+    if (!folderName) {
+      const root = { href: '/', name: 'TGDrive', isDir: true, mtimeMs: Date.now() };
+      if (!depth) return send([root]);
+      // Root files belong in the drive listing, beside the folders.
+      const rf = await this.drive.rootFolder().catch(() => null);
+      const files = rf ? this.drive.rootListing().active : [];
+      return send([root,
+        ...this.store.data.folders.map((f) => ({ href: href([f.name]), name: f.name, isDir: true, mtimeMs: f.lastSyncAt || f.createdAt })),
+        ...files.map((f) => ({ href: href([f.relPath]), name: f.relPath, isDir: false, size: f.size, mtimeMs: f.mtimeMs }))]);
+    }
+    const folder = this.drive.folderByName(folderName);
+    if (!folder && !rel) {
+      const rf = await this.drive.rootFolder().catch(() => null);
+      const entry = rf && this.drive.fileEntry(rf, folderName);
+      if (!entry) { res.writeHead(404); return res.end(); }
+      return send([{ href: href([folderName]), name: folderName, isDir: false, size: entry.size, mtimeMs: entry.mtimeMs }]);
+    }
+    if (!folder) { res.writeHead(404); return res.end(); }
+    const entry = rel ? this.drive.fileEntry(folder, rel) : null;
+    if (entry) return send([{ href: href([folderName, ...rel.split('/')]), name: rel.split('/').pop(), isDir: false, size: entry.size, mtimeMs: entry.mtimeMs }]);
+    // A name that isn't there must say 404. Answering with an invented
+    // directory is how rclone decides a new file already exists as a
+    // folder, and then the copy has nowhere to go.
+    if (rel && !this.drive.dirExists(folder, rel)) { res.writeHead(404); return res.end(); }
+    const self = { href: href([folderName, ...(rel ? rel.split('/') : [])]), name: rel ? rel.split('/').pop() : folderName, isDir: true, mtimeMs: folder.lastSyncAt || folder.createdAt };
+    if (!depth) return send([self]);
+    const { dirs, files } = this.drive.listDir(folder, rel);
+    return send([self,
+      ...dirs.map((d) => ({ href: href([folderName, ...(rel ? rel.split('/') : []), d]), name: d, isDir: true, mtimeMs: Date.now() })),
+      ...files.map((f) => ({ href: href([folderName, ...f.relPath.split('/')]), name: f.relPath.split('/').pop(), isDir: false, size: f.size, mtimeMs: f.mtimeMs })),
+    ]);
+  }
+}
+module.exports = { WebDavServer, propfindXml };

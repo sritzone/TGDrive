@@ -1,0 +1,11 @@
+# The code is written on Linux and built on Windows, so line endings
+# get normalised in the repository and nobody's checkout fights them.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.zip binary
+*.exe binary

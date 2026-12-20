@@ -1,0 +1,69 @@
+# Dependencies and build output
+node_modules/
+dist/
+out/
+release/
+*.exe
+*.msi
+*.blockmap
+latest*.yml
+
+# Secrets — the most important block in this file.
+# TGDrive ships with no Telegram key, and a user's api_id/api_hash or
+# session must never reach this public repository either. The app keeps
+# them in userData (tgdrive.json, session.json), but people copy folders
+# around, so the names are blocked wherever they land.
+.env
+.env.*
+!.env.example
+tgdrive.json
+session.json
+*.session
+*session*.json
+mount-state.json
+tgdrive-index.json
+src/main/buildKey.generated.json
+build-key.json
+*.pem
+*.key
+credentials*.json
+
+# App data that should never live in the repo
+/tools/
+cache/
+previews/
+rclone/
+rclone.zip
+rclone.exe
+*.log
+logs/
+
+# Logs and diagnostics
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+crash*.log
+*.dmp
+
+# Editors and tools
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.suo
+*.user
+
+# Operating system junk
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+System Volume Information/
+
+# Archives people make while testing
+*.zip
+*.7z
+*.rar

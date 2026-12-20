@@ -1,0 +1,78 @@
+{
+  "author": {
+    "name": "SR IT Zone"
+  },
+  "build": {
+    "appId": "com.sritzone.tgdrive",
+    "asar": true,
+    "copyright": "Copyright (c) 2026 SR IT Zone (Safi). All rights reserved.",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.md"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "TGDrive-Setup-${version}.exe",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "shortcutName": "TGDrive"
+    },
+    "portable": {
+      "artifactName": "TGDrive-Portable-${version}.exe"
+    },
+    "productName": "TGDrive",
+    "publish": [
+      {
+        "owner": "sritzone",
+        "provider": "github",
+        "repo": "TGDrive"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        },
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "portable"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "telegram": "^2.22.2"
+  },
+  "description": "TGDrive - use your own Telegram account as private cloud storage for your folders.",
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "main": "src/main/main.js",
+  "name": "tgdrive",
+  "private": true,
+  "scripts": {
+    "check": "node scripts/check-syntax.js",
+    "dist": "electron-builder --win nsis portable",
+    "pack": "electron-builder --win --dir",
+    "start": "electron .",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "version": "0.1.0"
+}

@@ -1,0 +1,68 @@
+TGDrive Licence
+
+Copyright (c) 2026 SR IT Zone (Safi). All rights reserved.
+
+TGDrive — its source code, artwork, name, logo and documentation — is
+proprietary software owned by SR IT Zone. The source is published in a
+public repository so anyone can read it and check what the program does
+with their files. That transparency is deliberate, but it is not open
+source, and it grants nothing beyond what is written below.
+
+What you may do
+---------------
+
+  * Download TGDrive and use it free of charge, at home or at work,
+    on as many of your own computers as you like, with your own
+    Telegram account and your own Telegram API key.
+  * Read the source, learn from it, and build your own copy to run
+    for yourself.
+  * Share a link to the official repository or releases, so people
+    get TGDrive from its real home.
+  * Report bugs and suggest changes. If you send a contribution and
+    SR IT Zone accepts it, you agree the project may use, modify and
+    distribute that contribution as part of TGDrive under this
+    licence, without owing you payment or a separate agreement. You
+    keep the copyright in your own original work.
+
+What you may not do
+-------------------
+
+Without written permission from SR IT Zone, you may not:
+
+  * sell TGDrive, rent it, bundle it into a paid product or service,
+    or charge anyone for it in any other way;
+  * rebrand it, rename it, or present TGDrive or a modified version
+    of it as your own product;
+  * redistribute the program or its source, modified or not, except
+    by linking to the official repository;
+  * remove or alter copyright, licence or attribution notices;
+  * use the TGDrive name or logo to promote another product, or in a
+    way that suggests SR IT Zone endorses you.
+
+Want to do one of these? Ask first. Permission may well be granted —
+it just isn't granted by default.
+
+Other people's software
+-----------------------
+
+Telegram, rclone, WinFsp, Electron, GramJS and the other components
+TGDrive relies on belong to their own authors and keep their own
+licences. They are listed in THIRD-PARTY-NOTICES.md, and nothing in
+this licence takes away the rights those licences give you in those
+components. TGDrive does not bundle rclone or WinFsp; it downloads the
+official rclone build with your knowledge, and you install WinFsp
+yourself.
+
+TGDrive is not affiliated with, endorsed by, or connected to Telegram.
+Your files stay in your own Telegram account, under your own API key,
+and you are responsible for what you store there and for following
+Telegram's terms of service.
+
+No warranty
+-----------
+
+TGDrive is provided "as is", without warranty of any kind. SR IT Zone
+is not liable for data loss, account restrictions, or any other damage
+arising from its use. The Recycle Bin exists because accidents happen,
+but it is not a backup: keep another copy of anything you cannot
+replace.
