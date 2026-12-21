@@ -28,10 +28,10 @@ Your files travel from your computer straight to your Telegram account — and t
 
 | | |
 |---|---|
-| [**⬇ TGDrive Setup**](https://github.com/sritzone/TGDrive/releases/latest) | **Recommended.** Installs TGDrive with Desktop and Start Menu shortcuts, starts with Windows, and mounts your drive on its own. |
-| [**⬇ TGDrive Portable**](https://github.com/sritzone/TGDrive/releases/latest) | Runs without installing anything. Settings and your session still live in your Windows user profile, so it's portable in the "no installer" sense, not the "USB stick" one. |
+| [**⬇ TGDrive Setup**](https://github.com/sritzone/TGDrive/releases/download/v0.1.0/TGDrive-Setup-0.1.0.exe) | **Recommended.** Installs TGDrive with Desktop and Start Menu shortcuts, starts with Windows, and mounts your drive on its own. |
+| [**⬇ TGDrive Portable**](https://github.com/sritzone/TGDrive/releases/download/v0.1.0/TGDrive-Portable-0.1.0.exe) | Runs without installing anything. Settings and your session still live in your Windows user profile, so it's portable in the "no installer" sense, not the "USB stick" one. |
 
-Both live on the [latest release](https://github.com/sritzone/TGDrive/releases/latest) page, with the version in the filename, and both are the same app — the installer is simply the one that remembers to start with your PC. The version you're running sits at the bottom of Settings, and TGDrive can check GitHub for a newer one whenever you ask.
+Those buttons download the file straight away. The [latest release](https://github.com/sritzone/TGDrive/releases/latest) page has the release notes and the same files under Assets, with the version in the filename, and both are the same app — the installer is simply the one that remembers to start with your PC. The version you're running sits at the bottom of Settings, and TGDrive can check GitHub for a newer one whenever you ask.
 
 Two things worth knowing before the first run, neither of them alarming:
 

@@ -62,9 +62,11 @@ npm run dist
 
 The filenames carry the version on purpose, so anyone can tell
 which build they have just by looking at it, and old releases stay
-easy to tell apart. Because the names change each release, the
-README's download buttons point at the latest release page rather
-than straight at a file. Leave `latest.yml` and the
+easy to tell apart. The README's download buttons point straight at
+the current exe files, because GitHub buries Assets under the release
+notes and people shouldn't have to hunt for a download. That has one
+cost: the buttons carry a version, so updating them is part of every
+release (step 4.7). Leave `latest.yml` and the
 `.blockmap` files in `dist/` — TGDrive checks for updates but
 doesn't auto-install them, so nothing needs those.
 
@@ -90,9 +92,15 @@ A build that only passed `npm start` hasn't been tested yet.
    mean it: GitHub's "latest" skips pre-releases, so the README
    download buttons and the in-app update check wouldn't see it.
 
-That's the whole release. The download links move to the new files
-by themselves, and installed copies notice the update on their next
-check.
+7. **Point the README at the new files.** In `README.md`, the Setup and
+   Portable buttons link directly to
+   `releases/download/v<version>/TGDrive-Setup-<version>.exe` (and the
+   Portable twin). Change both versions to the one you just published,
+   or the buttons keep handing out the old build. The "latest release"
+   link under them and the in-app update check move by themselves.
+
+That's the whole release. Installed copies notice the update on their
+next check.
 
 ## Release notes template
 
