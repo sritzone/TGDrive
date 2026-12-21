@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { foldChannel } = require('../core/metadata');
+const { mergeChannel, applyListing } = require('../core/listing');
 const { belongsInBin, safeRelPath, isDisposableName } = require('../core/rules');
 const { planChunks, validateParts } = require('../core/chunking');
 const { encryptBuffer, decryptBuffer, isEncrypted, randomRemoteName } = require('../core/cryptoBox');
@@ -28,13 +28,75 @@ class DriveService {
     this.cacheDir = cacheDir;
     this.listings = new Map();   // folderId -> {active, binned, loadedAt}
     this.mounted = false;
+    this.loading = null;         // {phase, done, total} for the UI, or null
+    this.onLoading = null;       // main.js pushes state when this changes
+    // Sync hands its listings here instead of counting on its own, so
+    // the drive, the counts, and the cache always move together.
+    if (engine) { engine.onListing = (folder, listing) => this.adoptListing(folder, listing); engine.getListing = (id) => this.listings.get(id); }
+    this._loadListingCache();
   }
   adapter() { const a = this.getAdapter(); if (!a) throw new Error('Sign in to Telegram first.'); return a; }
 
+  _setLoading(loading) { this.loading = loading; if (this.onLoading) this.onLoading(); }
+
+  /** Last known listings, on disk. The window and the drive open with
+   *  real folders and real counts immediately, and Telegram corrects
+   *  them in the background — a slow connection should never look
+   *  like an empty drive. Channels stay the source of truth; this is
+   *  only what we show while we're asking. */
+  _cacheFile() { return this.store.file ? path.join(path.dirname(this.store.file), 'listings-cache.json') : null; }
+  _loadListingCache() {
+    const file = this._cacheFile(); if (!file) return;
+    let saved; try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return; }
+    const known = new Map([...(this.store.data.folders || []), ...(this.store.data.rootFolder ? [this.store.data.rootFolder] : [])].map((f) => [f.id, f]));
+    for (const [id, listing] of Object.entries(saved.listings || {})) {
+      if (!known.has(id) || !Array.isArray(listing.active)) continue;
+      this.listings.set(id, { active: listing.active, binned: listing.binned || [], loadedAt: listing.loadedAt || 0, cached: true });
+      applyListing(known.get(id), listing); // counts follow the listing, even from cache
+    }
+  }
+  _saveListingCache() {
+    const file = this._cacheFile(); if (!file) return;
+    try {
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), listings: Object.fromEntries(this.listings) }));
+      fs.renameSync(tmp, file);
+    } catch { /* a cache that can't write just means a slower start */ }
+  }
+
+  /** The single door a fresh listing comes through: memory, counts,
+   *  Recycle Bin, disk cache. Refresh and sync both use it. */
+  adoptListing(folder, { active, binned }) {
+    for (const e of [...active, ...binned]) this._revealPath(e);
+    const listing = { active, binned, loadedAt: Date.now() };
+    this.listings.set(folder.id, listing);
+    if (this.engine) this.engine._mergeRemoteBin(folder, binned);
+    applyListing(folder, listing);
+    this._saveListingCache();
+    return listing;
+  }
+
+  /** A few folders at once, not all of them: Telegram flood-waits
+   *  accounts that ask for everything in the same breath. */
+  async _inParallel(items, limit, fn) {
+    const queue = [...items]; let done = 0;
+    const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+      while (queue.length) { const item = queue.shift(); await fn(item); done++; if (this.loading) this._setLoading({ ...this.loading, done }); }
+    });
+    await Promise.all(workers);
+  }
+
   /** Discover private channels (including ones made on the phone) and
    *  load every folder listing. Chats and groups are never touched. */
-  async refresh() {
+  refresh() {
+    // Startup, a timer, and a mount can all ask at once. One refresh
+    // serves them all; three parallel ones only earn a flood wait.
+    if (!this._refreshing) this._refreshing = this._refresh().finally(() => { this._refreshing = null; this._setLoading(null); });
+    return this._refreshing;
+  }
+  async _refresh() {
     const adapter = this.adapter();
+    this._setLoading({ phase: 'connecting', done: 0, total: 0 });
     const channels = await adapter.listPrivateChannels();
     const removed = new Set((this.store.data.removedFolders || []).map((r) => String(r.channelId)));
     for (const ch of channels) {
@@ -50,7 +112,9 @@ class DriveService {
     // rather than silently dropping it.
     const live = new Set(channels.map((c) => c.channelId));
     for (const f of this.store.data.folders) if (!live.has(String(f.channelId))) f.lastError = 'Channel not found on Telegram.';
-    for (const f of this.store.data.folders) if (live.has(String(f.channelId))) await this.loadFolder(f).catch((e) => { f.lastError = e.message; });
+    const todo = this.store.data.folders.filter((f) => live.has(String(f.channelId)));
+    this._setLoading({ phase: 'loading folders', done: 0, total: todo.length });
+    await this._inParallel(todo, 3, (f) => this.loadFolder(f).catch((e) => { f.lastError = e.message; }));
     // Files copied straight onto the drive letter live here. Refresh
     // them with everything else, but never let the root break folders.
     await this.rootFolder().then((r) => this.loadFolder(r)).catch((e) => this.store.log('error', 'Could not load the files on the drive itself', e.message));
@@ -61,24 +125,9 @@ class DriveService {
 
   async loadFolder(folder) {
     const messages = await this.adapter().readChannel(folder.channelId);
-    const { active, binned } = foldChannel(messages);
-    // Files someone dropped into the channel from the phone have no
-    // TGDrive caption. Show them as plain files instead of hiding them.
-    const known = new Set();
-    for (const e of [...active, ...binned]) for (const p of e.parts || []) known.add(p.messageId);
-    for (const m of messages) {
-      if (!m.document || known.has(m.id) || String(m.caption).startsWith('TGDRIVE')) continue;
-      const relPath = safeRelPath(m.document.name);
-      if (!relPath || active.some((e) => e.relPath === relPath)) continue;
-      active.push({ relPath, size: m.document.size, mtimeMs: m.dateMs, hash: null, fileId: `msg-${folder.channelId}-${m.id}`, version: 1, partCount: 1, parts: [{ index: 0, messageId: m.id, length: m.document.size }], complete: true, fromPhone: true });
-    }
-    for (const e of [...active, ...binned]) this._revealPath(e);
-    this.listings.set(folder.id, { active, binned, loadedAt: Date.now() });
-    this.engine._mergeRemoteBin(folder, binned);
-    folder.fileCount = active.length;
-    folder.totalBytes = active.reduce((s, e) => s + e.size, 0);
+    const listing = this.adoptListing(folder, mergeChannel(messages, folder.channelId));
     folder.lastError = null; folder.synced = true;
-    return { active, binned };
+    return listing;
   }
 
   _revealPath(entry) {
@@ -109,6 +158,14 @@ class DriveService {
   async rootFolder() {
     if (this._rootPromise) return this._rootPromise;
     this._rootPromise = (async () => {
+      // Known root = no network. Explorer asks for the root listing
+      // constantly, and it must never wait on Telegram to learn
+      // something this computer already knows.
+      const known = this.store.data.rootFolder;
+      if (known && known.channelId) {
+        if (!this.listings.has(ROOT_ID)) await this.loadFolder(known).catch(() => { this.listings.set(ROOT_ID, { active: [], binned: [], loadedAt: 0 }); });
+        return known;
+      }
       const idx = await this.adapter().ensureIndexChannel();
       let root = this.store.data.rootFolder;
       if (!root || String(root.channelId) !== String(idx.channelId)) {
@@ -279,10 +336,29 @@ class DriveService {
    *  every file stay on Telegram, and Sync can restore it. */
   async removeFromDrive(id) {
     const f = this.store.folder(id); if (!f) return;
-    this.store.data.removedFolders = [...(this.store.data.removedFolders || []).filter((r) => String(r.channelId) !== String(f.channelId)), { channelId: f.channelId, name: f.name, removedAt: Date.now() }];
+    this.store.data.removedFolders = [...(this.store.data.removedFolders || []).filter((r) => String(r.channelId) !== String(f.channelId)), { channelId: f.channelId, folderId: f.id, name: f.name, removedAt: Date.now() }];
     this.store.data.folders = this.store.data.folders.filter((x) => x.id !== id);
-    this.listings.delete(id);
+    this.listings.delete(id); this._saveListingCache();
     this.store.log('folder', `Removed "${f.name}" from the drive (Telegram channel kept)`); this.store.save();
+    await this.saveIndex().catch(() => {});
+  }
+  /** The one destructive folder action. The channel goes first,
+   *  because dropping the entry alone would let refresh() rediscover
+   *  the channel as a folder. If Telegram refuses, the entry stays
+   *  and the error is shown — nothing local is touched. */
+  async removeForever(channelId) {
+    const entry = (this.store.data.removedFolders || []).find((r) => String(r.channelId) === String(channelId));
+    if (!entry) throw new Error('That folder is not in the removed list.');
+    await this.adapter().deleteChannel(entry.channelId);
+    this.store.data.removedFolders = this.store.data.removedFolders.filter((r) => String(r.channelId) !== String(channelId));
+    this.store.data.bin = (this.store.data.bin || []).filter((b) => String(b.channelId) !== String(channelId));
+    if (entry.folderId) {
+      this.listings.delete(entry.folderId);
+      delete this.store.data.virtualDirs[entry.folderId];
+      delete this.store.data.manifests[entry.folderId];
+    }
+    this.store.log('folder', `Removed "${entry.name}" forever (Telegram channel deleted)`);
+    this.store.save();
     await this.saveIndex().catch(() => {});
   }
   async restoreRemoved(channelId) {

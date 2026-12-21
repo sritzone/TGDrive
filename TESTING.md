@@ -10,7 +10,7 @@ that'll find problems fastest.
 
 ## Already verified
 
-`npm test` runs 42 tests, all passing, and `npm run check` syntax-checks
+`npm test` runs 68 tests, all passing, and `npm run check` syntax-checks
 every JavaScript file.
 
 - Recycle Bin rules: real files go in, empty files, `~$` lock files,
@@ -95,6 +95,9 @@ misbehaves after an update, `loginWithQr` in
 - [ ] A private **TGDrive** channel is created, an index file is uploaded and pinned, and the revision goes up when you press "Save index to Telegram now".
 - [ ] Private channels you already had appear as folders. **No chat, group or Saved Messages appears anywhere.**
 - [ ] A private channel made on the phone shows up after a sync, and a file dropped into it from the phone is visible.
+- [ ] **Phone media, Safi's 2026-12-21 screenshots.** A folder of videos sent through Telegram shows `.mp4` names with video icons in Explorer (never `file-4`), a captioned video keeps its title, phone photos appear as `.jpg` and open, and the file count and size are the same on the Drive page, the folder row, and after pressing Sync — sync used to zero a folder like this. Delete one phone video in Explorer: it goes to the Recycle Bin and stays gone after a refresh, and restoring it doesn't leave two copies.
+- [ ] **This PC shows a size for Z:.** Used space matches the Drive page, free space reads about 1 TB, and copying a big file moves the used figure within a minute (rclone caches it for `--dir-cache-time`, 30s). The WebDAV side is unit-tested; WinFsp's rendering of it is not.
+- [ ] **A cold start doesn't hang.** With the network unplugged, TGDrive still opens with the cached folders and counts and says it couldn't reach Telegram. On a slow connection the Drive page shows "Connecting…" then "Loading folders n/m", the window stays usable throughout, and a Telegram that never answers produces an error within about 30 seconds instead of a frozen app.
 
 **The drive**
 - [ ] **The red-X ghost should clean itself up.** The real diagnosis
@@ -162,7 +165,16 @@ misbehaves after an update, `loginWithQr` in
       other computers, retention sits in the Recycle
       Bin, and Settings is just appearance, startup, uploads, cache,
       encryption and account.
-- [ ] "Check for updates" before any release exists says so politely. After you publish one, it should offer the download.
+- [ ] Updates, end to end, on real Windows — this is the part no test
+      here can prove. Publish a throwaway patch release, then check:
+      the notification appears (and clicking it opens the popup), the
+      popup shows your notes, **Update now** downloads with real
+      progress, the drive unmounts, Setup installs without a wizard
+      or a SmartScreen stop, and TGDrive comes back on the new version
+      with the drive remounted. Repeat from the Portable exe, which
+      should download beside itself and open the new copy instead of
+      pretending to install. **Later** should stay quiet for a day,
+      and Settings → Updates should offer the same update meanwhile.
 - [ ] The log updates live, exports, and clears. Trigger a Telegram rate limit if you can and check the message is readable.
 
 **Packaging**

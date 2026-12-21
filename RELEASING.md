@@ -62,13 +62,16 @@ npm run dist
 
 The filenames carry the version on purpose, so anyone can tell
 which build they have just by looking at it, and old releases stay
-easy to tell apart. The README's download buttons point straight at
-the current exe files, because GitHub buries Assets under the release
-notes and people shouldn't have to hunt for a download. That has one
-cost: the buttons carry a version, so updating them is part of every
-release (step 4.7). Leave `latest.yml` and the
-`.blockmap` files in `dist/` — TGDrive checks for updates but
-doesn't auto-install them, so nothing needs those.
+easy to tell apart. Because the names change each release, the
+README's download buttons point at the latest release page rather
+than straight at a file, so they never need editing. Leave `latest.yml` and the
+`.blockmap` files in `dist/` — nothing needs them. TGDrive doesn't
+use electron-updater; its own updater reads the GitHub release
+directly and looks for exactly `TGDrive-Setup-<version>.exe` and
+`TGDrive-Portable-<version>.exe`, so dragging in the two exe files
+by hand is genuinely the whole job. The flip side is worth knowing:
+rename a file on upload, or publish only one of them, and that kind
+of copy falls back to sending people to the release page.
 
 ## 3. Test the actual exe
 
@@ -92,15 +95,19 @@ A build that only passed `npm start` hasn't been tested yet.
    mean it: GitHub's "latest" skips pre-releases, so the README
    download buttons and the in-app update check wouldn't see it.
 
-7. **Point the README at the new files.** In `README.md`, the Setup and
-   Portable buttons link directly to
-   `releases/download/v<version>/TGDrive-Setup-<version>.exe` (and the
-   Portable twin). Change both versions to the one you just published,
-   or the buttons keep handing out the old build. The "latest release"
-   link under them and the in-app update check move by themselves.
+That's the whole release. The README's latest-release links move to
+the new version by themselves, and running copies notice within six
+hours at the latest — a Windows notification, a popup with your
+release notes in it, and one **Update now** button that downloads,
+verifies, installs silently, and relaunches. Which is also why the
+notes matter more than they used to: they're no longer a page people
+might visit, they're the thing TGDrive puts in front of everyone.
+Write the first few lines for a person deciding whether to press a
+button.
 
-That's the whole release. Installed copies notice the update on their
-next check.
+One honest limit: the updater only exists in builds that carry it, so
+anyone on a version from before it shipped still has to download one
+release by hand. After that, TGDrive looks after itself.
 
 ## Release notes template
 

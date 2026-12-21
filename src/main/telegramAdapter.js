@@ -8,6 +8,7 @@
  *  resolve those channel ids after a restart. Chats are never read,
  *  imported, or synced. */
 const { encodeCaption, encodeMachine } = require('../core/metadata');
+const { mediaName } = require('../core/mediaNames');
 
 const CHANNEL_PREFIX = 'TGDrive · ';
 const INDEX_TITLE = 'TGDrive'; // private index channel; pinned index file lives here
@@ -37,12 +38,67 @@ function friendly(e) {
   return e instanceof Error ? e : new Error(m);
 }
 
+/** A stuck GramJS call must become a sentence, not a hang. The
+ *  underlying request may still finish later; nothing here cancels
+ *  Telegram's side, it just stops TGDrive waiting forever. */
+function withTimeout(promise, ms, what) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Telegram didn't answer while ${what} (${Math.round(ms / 1000)}s). Check the connection and try again.`)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise), limit]).finally(() => clearTimeout(timer));
+}
+
+/** Iterate a GramJS async iterator, timing out each page rather than
+ *  the whole walk — a channel with ten thousand messages may honestly
+ *  take minutes, but no single page should take half a minute. */
+async function collect(iterator, ms, what, map) {
+  const out = [];
+  for (;;) {
+    const { value, done } = await withTimeout(iterator.next(), ms, what);
+    if (done) return out;
+    const item = map(value);
+    if (item) out.push(item);
+  }
+}
+
+const TIMEOUTS = { connect: 20000, user: 15000, page: 30000, call: 30000 };
+
+/** What a message's media really is. Documents carry attributes —
+ *  filename, video, audio, sticker — and Telegram-sent videos have no
+ *  filename at all, so the name comes from core/mediaNames.js. Photo
+ *  messages aren't documents; dropping them (the old behaviour) made
+ *  a channel of phone photos look empty. downloadMedia handles both,
+ *  so photos only needed a name and a size. */
 function documentInfo(m) {
-  const doc = m && m.media && m.media.document;
+  const media = m && m.media;
+  if (!media) return null;
+  const dateMs = (m.date || 0) * 1000, caption = m.message || '';
+  if (media.photo && !media.document) {
+    const sizes = (media.photo.sizes || []).map((x) => Number(x.size) || (x.bytes ? x.bytes.length : 0) || 0);
+    const size = Math.max(0, ...sizes);
+    return { name: mediaName({ kind: 'photo', mimeType: 'image/jpeg', caption, dateMs }),
+      size, mimeType: 'image/jpeg', kind: 'photo' };
+  }
+  const doc = media.document;
   if (!doc) return null;
-  let name = null;
-  for (const a of doc.attributes || []) if (a.className === 'DocumentAttributeFilename') name = a.fileName;
-  return { name: name || `file-${m.id}`, size: Number(doc.size) || 0, mimeType: doc.mimeType || 'application/octet-stream' };
+  let filename = null, kind = 'file', title = null, performer = null;
+  for (const a of doc.attributes || []) {
+    if (a.className === 'DocumentAttributeFilename') filename = a.fileName;
+    else if (a.className === 'DocumentAttributeVideo') kind = a.roundMessage ? 'videoNote' : 'video';
+    else if (a.className === 'DocumentAttributeAudio') { kind = a.voice ? 'voice' : 'audio'; title = a.title || null; performer = a.performer || null; }
+    else if (a.className === 'DocumentAttributeAnimated' && kind === 'file') kind = 'gif';
+    else if (a.className === 'DocumentAttributeSticker') kind = 'sticker';
+  }
+  if (kind === 'file') {
+    const mime = String(doc.mimeType || '');
+    if (mime.startsWith('video/')) kind = 'video';
+    else if (mime.startsWith('audio/')) kind = 'audio';
+    else if (mime.startsWith('image/')) kind = mime === 'image/gif' ? 'gif' : 'photo';
+  }
+  return { name: mediaName({ filename, kind, mimeType: doc.mimeType, caption, dateMs, title, performer }),
+    size: Number(doc.size) || 0, mimeType: doc.mimeType || 'application/octet-stream', kind };
 }
 
 class TelegramAdapter {
@@ -54,15 +110,25 @@ class TelegramAdapter {
     this.client = new TelegramClient(new StringSession(session || ''), this.apiId, this.apiHash, { connectionRetries: 5, retryDelay: 1500, autoReconnect: true });
     this.entities = new Map();   // channelId(string) -> GramJS entity
     this.me = null;
+    this._inflight = new Map();  // same question asked twice = one request
+    this._channelCache = new Map(); // channelId -> {at, messages}, seconds only
   }
 
-  async connect() { try { await this.client.connect(); } catch (e) { throw friendly(e); } }
+  /** One request per question. Refresh, the index, and a mount all
+   *  used to ask Telegram for the same dialog list at once. */
+  _once(key, fn) {
+    if (!this._inflight.has(key)) this._inflight.set(key, Promise.resolve().then(fn).finally(() => this._inflight.delete(key)));
+    return this._inflight.get(key);
+  }
+  _forget(channelId) { this._channelCache.delete(String(channelId)); }
+
+  async connect() { try { await withTimeout(this.client.connect(), TIMEOUTS.connect, 'connecting'); } catch (e) { throw friendly(e); } }
   async disconnect() { try { await this.client.disconnect(); } catch { /* closing anyway */ } }
   sessionString() { return this.client.session.save(); }
 
   async currentUser() {
     try {
-      const me = await this.client.getMe();
+      const me = await withTimeout(this.client.getMe(), TIMEOUTS.user, 'checking the signed-in account');
       if (!me) return null;
       this.me = { id: String(me.id), firstName: me.firstName || '', lastName: me.lastName || '', username: me.username || null, phone: me.phone || null, premium: !!me.premium };
       return this.me;
@@ -140,17 +206,16 @@ class TelegramAdapter {
 
   /** Find TGDrive's own channels. Nothing else in the account is read. */
   async listOwnChannels() {
-    const found = [];
-    try {
-      for await (const d of this.client.iterDialogs({})) {
-        const e = d.entity;
-        if (e && e.className === 'Channel' && typeof e.title === 'string' && (e.title.startsWith(CHANNEL_PREFIX) || e.title === INDEX_TITLE)) {
+    return this._once('own-channels', async () => {
+      try {
+        return await collect(this.client.iterDialogs({}), TIMEOUTS.page, 'listing your TGDrive channels', (d) => {
+          const e = d.entity;
+          if (!(e && e.className === 'Channel' && typeof e.title === 'string' && (e.title.startsWith(CHANNEL_PREFIX) || e.title === INDEX_TITLE))) return null;
           this.entities.set(String(e.id), e);
-          found.push({ channelId: String(e.id), title: e.title });
-        }
-      }
-    } catch (e) { throw friendly(e); }
-    return found;
+          return { channelId: String(e.id), title: e.title };
+        });
+      } catch (e) { throw friendly(e); }
+    });
   }
 
   async channel(channelId) {
@@ -187,16 +252,27 @@ class TelegramAdapter {
   }
 
   // ---- files ----------------------------------------------------------
-  /** All TGDrive messages in a channel, oldest first. */
+  /** All messages in a channel, oldest first. GramJS pages this
+   *  itself (100 at a time); there's no honest limit to set, because
+   *  the listing IS every message. A few seconds of memory cache
+   *  stops refresh-then-sync-then-index reading the same channel
+   *  three times in a row, and any write to the channel drops it,
+   *  so a fresh upload is never hidden by it. */
   async readChannel(channelId) {
-    const entity = await this.channel(channelId);
-    const msgs = [];
-    try {
-      for await (const m of this.client.iterMessages(entity, {})) {
-        msgs.push({ id: m.id, caption: m.message || '', message: m.message || '', dateMs: (m.date || 0) * 1000, hasMedia: !!m.media, document: documentInfo(m), _raw: m });
-      }
-    } catch (e) { throw friendly(e); }
-    return msgs.reverse();
+    const key = String(channelId);
+    const hit = this._channelCache.get(key);
+    if (hit && Date.now() - hit.at < 15000) return hit.messages;
+    return this._once(`channel-${key}`, async () => {
+      const entity = await this.channel(channelId);
+      let msgs;
+      try {
+        msgs = await collect(this.client.iterMessages(entity, {}), TIMEOUTS.page, 'reading a folder from Telegram',
+          (m) => ({ id: m.id, caption: m.message || '', message: m.message || '', dateMs: (m.date || 0) * 1000, hasMedia: !!m.media, document: documentInfo(m) }));
+      } catch (e) { throw friendly(e); }
+      msgs.reverse();
+      this._channelCache.set(key, { at: Date.now(), messages: msgs });
+      return msgs;
+    });
   }
 
   async uploadPart(channelId, absPath, meta, onProgress) {
@@ -209,6 +285,7 @@ class TelegramAdapter {
         progressCallback: onProgress ? (p) => onProgress(Math.max(0, Math.min(1, Number(p) || 0))) : undefined,
       });
       const msg = Array.isArray(sent) ? sent[0] : sent;
+      this._forget(channelId);
       return { messageId: msg.id };
     } catch (e) { throw friendly(e); }
   }
@@ -230,6 +307,7 @@ class TelegramAdapter {
   async sendMarker(channelId, meta) {
     const entity = await this.channel(channelId);
     const m = await this.client.sendMessage(entity, { message: encodeCaption(meta) });
+    this._forget(channelId);
     return { messageId: m.id };
   }
 
@@ -237,22 +315,23 @@ class TelegramAdapter {
     if (!ids || !ids.length) return;
     const entity = await this.channel(channelId);
     try { await this.client.deleteMessages(entity, ids, { revoke: true }); } catch (e) { throw friendly(e); }
+    this._forget(channelId);
   }
   /** Private broadcast channels only - never chats, groups, or Saved
    *  Messages. A private channel the user makes on their phone is how
    *  they add a drive folder from mobile, so TGDrive adopts those. */
   async listPrivateChannels() {
-    const found = [];
-    try {
-      for await (const d of this.client.iterDialogs({})) {
-        const e = d.entity;
-        if (!e || e.className !== 'Channel') continue;
-        if (e.megagroup || e.gigagroup || e.username) continue; // groups and public channels aren't drive folders
-        this.entities.set(String(e.id), e);
-        found.push({ channelId: String(e.id), title: e.title, isIndex: e.title === INDEX_TITLE });
-      }
-    } catch (e) { throw friendly(e); }
-    return found;
+    return this._once('private-channels', async () => {
+      try {
+        return await collect(this.client.iterDialogs({}), TIMEOUTS.page, 'listing your private channels', (d) => {
+          const e = d.entity;
+          if (!e || e.className !== 'Channel') return null;
+          if (e.megagroup || e.gigagroup || e.username) return null; // groups and public channels aren't drive folders
+          this.entities.set(String(e.id), e);
+          return { channelId: String(e.id), title: e.title, isIndex: e.title === INDEX_TITLE };
+        });
+      } catch (e) { throw friendly(e); }
+    });
   }
 
   async renameChannel(channelId, title) {
@@ -260,6 +339,17 @@ class TelegramAdapter {
     if (!entity) throw new Error('Channel not found.');
     try { await this.client.invoke(new this.Api.channels.EditTitle({ channel: entity, title })); entity.title = title; }
     catch (e) { throw friendly(e); }
+  }
+
+  /** Delete the channel itself, files and all. Only ever called from
+   *  Remove forever on a folder the user already removed, after its
+   *  own confirm. If Telegram refuses, the error travels up and the
+   *  caller keeps the folder in the removed list. */
+  async deleteChannel(channelId) {
+    const entity = await this.channel(channelId);
+    try { await this.client.invoke(new this.Api.channels.DeleteChannel({ channel: entity })); }
+    catch (e) { throw friendly(e); }
+    this.entities.delete(String(channelId));
   }
 
   async createPrivateChannel(title, about) {
@@ -273,6 +363,7 @@ class TelegramAdapter {
   async uploadRaw(channelId, absPath, caption, onProgress) {
     const entity = await this.channel(channelId);
     const sent = await this.client.sendFile(entity, { file: absPath, caption, forceDocument: true, progressCallback: onProgress });
+    this._forget(channelId);
     return { messageId: (Array.isArray(sent) ? sent[0] : sent).id };
   }
 
@@ -287,4 +378,4 @@ class TelegramAdapter {
   }
 }
 
-module.exports = { TelegramAdapter, CHANNEL_PREFIX, INDEX_TITLE, friendly };
+module.exports = { TelegramAdapter, CHANNEL_PREFIX, INDEX_TITLE, friendly, documentInfo, withTimeout, TIMEOUTS };

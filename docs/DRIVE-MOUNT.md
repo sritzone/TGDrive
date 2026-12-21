@@ -115,13 +115,23 @@ becomes a 429 to rclone and a plain sentence in the log, and a 403
 2. **Encryption also passes through memory**, since a file is encrypted
    whole before it's split into parts. Fine for documents, painful for
    huge media.
-3. **Directory listings come from memory.** TGDrive loads folder
-   listings at startup, on refresh, after syncs and when the index
-   revision moves. A file added on the phone may take up to a minute to
-   appear, until the next check or sync.
-4. **Free space is fiction.** Telegram has no quota to report, so the
-   dashboard shows what's used and says "unlimited" rather than
-   inventing a capacity.
+3. **Directory listings come from memory, and then from Telegram.**
+   The last listings live on disk, so the drive opens with real folders
+   and counts before Telegram answers; refresh (a few folders at a
+   time), syncs, and index moves correct them in the background. A file
+   added on the phone may take up to a minute to appear. Videos, photos,
+   and voice messages sent through Telegram itself get proper names and
+   extensions from their attributes — they used to arrive as `file-4`.
+4. **Used space is real; free space is headroom.** Telegram has no quota,
+   but Windows needs a number — with none, This PC showed the drive
+   with no bar and no size at all. The WebDAV root now answers the
+   RFC 4331 quota properties rclone asks for: `quota-used-bytes` is the
+   exact total from the listings, and `quota-available-bytes` is a
+   constant 1 TiB beyond it, so the total grows with the drive instead
+   of pretending to be a capacity. rclone caches that figure for
+   `--dir-cache-time` (30s here), so Explorer follows changes within
+   half a minute. Needs a Windows check: the protocol side is tested,
+   WinFsp's rendering isn't.
 
 ## Getting rclone and a letter
 

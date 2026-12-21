@@ -271,3 +271,29 @@ label.field input,label.field select{width:100%}
 .version-name b{font-size:16.5px;letter-spacing:-.02em}
 .version-pill{display:inline-block;padding:2px 11px;border-radius:999px;background:var(--accent-soft);color:var(--accent-dark);font-size:12px;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:.01em}
 [data-theme="dark"] .version-pill{color:#FF9A3D}
+
+/* update popup: a proper dialog, not an alert. Notes scroll in
+   their own box so the buttons never move, however long Safi writes. */
+.update-modal{width:min(520px,94vw);padding:26px 28px 22px}
+.update-head{display:flex;align-items:center;gap:16px;margin-bottom:16px}
+.update-head img{width:58px;height:58px;flex:none;object-fit:contain;background:#fff;border:1px solid var(--border);border-radius:15px}
+.update-head h2{font-size:19px;margin:0 0 2px}
+.update-versions{display:flex;align-items:center;gap:8px;color:var(--muted);font-variant-numeric:tabular-nums}
+.update-versions b{color:var(--accent-dark);font-size:15.5px}
+[data-theme="dark"] .update-versions b{color:#FF9A3D}
+.update-arrow{color:var(--accent);font-weight:800}
+.update-why{margin:0 0 14px}
+.update-notes{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--radius-sm);
+  padding:14px 18px;max-height:240px;overflow:auto;font-size:13px;margin-bottom:14px}
+.update-notes h4{margin:14px 0 6px;font-size:13.5px}
+.update-notes h4:first-child{margin-top:0}
+.update-notes p{margin:0 0 8px}
+.update-notes ul{margin:0 0 8px;padding-left:18px}
+.update-notes li{margin:2px 0}
+.update-notes code{font:12px Consolas,"Cascadia Mono",monospace;background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:0 5px}
+.update-err{color:var(--danger);background:var(--danger-soft);border-radius:var(--radius-sm);padding:10px 14px;font-size:13px;font-weight:600;margin:0 0 14px}
+.update-progress{margin:6px 0 4px}
+.update-progress .bar{height:12px;margin-bottom:10px}
+.update-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:18px}
+.update-actions .btn{height:44px;padding:9px 20px}
+.update-actions .grow-left{margin-right:auto}

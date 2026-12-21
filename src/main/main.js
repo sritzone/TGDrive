@@ -3,7 +3,8 @@
  *  renderer is allowed to touch. All Telegram work stays here; the
  *  renderer never sees a session string, an API hash, or a password
  *  it didn't just type. */
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, safeStorage, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, safeStorage, nativeTheme, Notification } = require('electron');
+const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -14,7 +15,7 @@ const { SyncEngine } = require('./syncEngine');
 const { DriveService } = require('./driveService');
 const { WebDavServer } = require('./webdav');
 const { DriveMount, detect } = require('./driveMount');
-const { checkForUpdates } = require('./updates');
+const { checkForUpdates, compareVersions, detectInstallKind, shouldPromptUpdate, downloadAsset } = require('./updates');
 const { validateApiKey, evaluateAccess, requireTaskAccess, requireSignInAccess } = require('../core/accessGate');
 const { KEY_TUTORIAL_VIDEO_URL, HOW_TO_USE_VIDEO_URL, MY_TELEGRAM_URL } = require('./config');
 /** TGDrive ships with no Telegram key at all. The only key that ever
@@ -31,7 +32,13 @@ function requireKey() { requireSignInAccess(accessInput()); return userKey(); }
 
 const ROOT = path.join(__dirname, '..', '..');
 let win = null, tray = null, store, secrets, engine, drive, webdav, mount, adapter = null, secretData = {};
-let syncTimer = null, peerTimer = null, quitting = false, quitCleanedUp = false, previewsRunning = null;
+let syncTimer = null, peerTimer = null, updateTimer = null, quitting = false, quitCleanedUp = false, previewsRunning = null;
+// Updates: versions already announced this run, the download in
+// flight (if any), and the verified file waiting to install. The
+// renderer never names a file — install only ever runs what this
+// process downloaded and checked itself.
+const sessionPrompted = [];
+let updateDownload = null, downloadedUpdate = null;
 const pendingAsks = new Map();
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -54,10 +61,11 @@ function state() {
     removedFolders: store.data.removedFolders || [],
     bin: store.data.bin, activity: store.data.activity,
     transfers: engine.transfers, syncing: [...engine.running.keys()],
-    stats: drive.stats(), mount: { mounted: mount.mounted, letter: mount.letter || store.settings.driveMount.letter, detect: mount.detect(), ...mount.status() },
+    stats: drive.stats(), loading: drive.loading, mount: { mounted: mount.mounted, letter: mount.letter || store.settings.driveMount.letter, detect: mount.detect(), ...mount.status() },
     cachePath: cacheDir(), dataPath: app.getPath('userData'),
     encryptionReady: !!secretData.encryptionPassword,
     systemDark: nativeTheme.shouldUseDarkColors,
+    updates: updateState(),
   };
 }
 function pushState() { emit('state', state()); }
@@ -151,6 +159,163 @@ function applyAutoStart() {
     args: app.isPackaged ? ['--hidden'] : [ROOT, '--hidden'] });
 }
 
+// ---------- updates -------------------------------------------------
+// Check on every launch and then every six hours, because TGDrive
+// lives in the tray for days at a time. A found update gets a Windows
+// notification and, when the window is there to see it, the popup.
+// Offline says nothing at all.
+
+function installKind() { return detectInstallKind({ isPackaged: app.isPackaged }); }
+
+/** What the renderer is allowed to know: the last real answer from
+ *  GitHub, when we last asked, and which kind of copy this is. A
+ *  remembered "update available" dies the moment it's the version
+ *  already running — that's what the morning after an update looks
+ *  like, and it shouldn't offer itself again. */
+function updateState() {
+  const u = store.data.updates || {};
+  let info = u.info || null;
+  if (info && info.status === 'update-available' && compareVersions(app.getVersion(), info.latest) >= 0) info = null;
+  return { info, lastCheckedAt: u.lastCheckedAt || null, kind: installKind(),
+    downloaded: downloadedUpdate ? { version: downloadedUpdate.version, file: downloadedUpdate.file } : null };
+}
+
+function rememberUpdateCheck(r) {
+  const u = store.data.updates || (store.data.updates = {});
+  u.lastCheckedAt = Date.now();
+  // "Couldn't reach GitHub" doesn't erase a real answer from earlier.
+  if (r.status !== 'unavailable') u.info = r;
+  store.save();
+}
+
+function showUpdatePopup() {
+  if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+  emit('updates', { ...updateState(), showPopup: true });
+}
+
+function notifyUpdate(info) {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({
+    title: `TGDrive ${info.latest} is available`,
+    body: `You're on ${app.getVersion()}. Updating keeps the bugs and security issues that are already fixed from staying on your PC.`,
+    icon: path.join(ROOT, 'assets', 'icon-256.png'),
+  });
+  n.on('click', showUpdatePopup);
+  n.show();
+}
+
+/** One check, automatic or asked for. Automatic checks respect the
+ *  quiet rules (once per version per session, a day of silence after
+ *  "Later"); a person pressing the button in Settings always gets an
+ *  answer, popup included. */
+async function runUpdateCheck({ manual = false } = {}) {
+  const r = await checkForUpdates(app.getVersion());
+  rememberUpdateCheck(r);
+  pushState();
+  if (r.status === 'update-available') {
+    if (manual) { showUpdatePopup(); }
+    else if (shouldPromptUpdate(r, { dismissed: store.data.updates?.dismissed || null, sessionPrompted })) {
+      sessionPrompted.push(r.latest);
+      store.log('app', `TGDrive ${r.latest} is available (you're on ${app.getVersion()})`);
+      notifyUpdate(r);
+      // The popup only interrupts a window someone can actually see.
+      // In the tray, the notification is the whole announcement, and
+      // clicking it brings the popup forward.
+      if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized()) emit('updates', { ...updateState(), showPopup: true });
+    }
+  }
+  return r;
+}
+
+function startUpdateChecks() {
+  clearInterval(updateTimer);
+  if (!store.settings.checkUpdatesOnStart) return;
+  // A few seconds in: after first paint and the drive, never in
+  // front of them. Signed in or not — an old build is an old build
+  // on the key screen too.
+  setTimeout(() => runUpdateCheck().catch(() => {}), 6000);
+  updateTimer = setInterval(() => runUpdateCheck().catch(() => {}), 6 * 60 * 60 * 1000);
+}
+
+/** Where the new exe lands. An installed copy downloads to temp,
+ *  because the file is rubbish the moment Setup finishes. A portable
+ *  copy downloads beside itself, since that exe IS the update and
+ *  the user has to be able to find it — Downloads if that folder
+ *  won't take it. */
+async function updateDownloadDir(kind) {
+  if (kind === 'portable') {
+    const beside = process.env.PORTABLE_EXECUTABLE_DIR
+      || (process.env.PORTABLE_EXECUTABLE_FILE && path.dirname(process.env.PORTABLE_EXECUTABLE_FILE));
+    if (beside) { try { await fsp.access(beside, fs.constants.W_OK); return beside; } catch { /* read-only stick: Downloads it is */ } }
+    return app.getPath('downloads');
+  }
+  return path.join(app.getPath('temp'), 'TGDrive-update');
+}
+
+async function downloadUpdate() {
+  const info = updateState().info;
+  if (!info || info.status !== 'update-available') throw new Error('There is no update to download. Check again first.');
+  const kind = installKind();
+  if (kind === 'dev') throw new Error('This is a development copy, so TGDrive will not install over it. The release page has the files.');
+  const asset = kind === 'portable' ? info.assets?.portable : info.assets?.setup;
+  if (!asset) throw new Error('That release does not carry the file this copy needs. The release page has whatever was published.');
+  if (updateDownload) throw new Error('The download is already running.');
+  if (downloadedUpdate && downloadedUpdate.version === info.latest && fs.existsSync(downloadedUpdate.file)) return downloadedUpdate;
+  const controller = new AbortController();
+  updateDownload = controller;
+  try {
+    emit('updates:progress', { phase: 'downloading', received: 0, total: asset.size, percent: 0 });
+    const r = await downloadAsset(asset, await updateDownloadDir(kind), {
+      signal: controller.signal,
+      onProgress: (p) => emit('updates:progress', { phase: 'downloading', ...p }),
+    });
+    downloadedUpdate = { version: info.latest, kind, file: r.file, size: r.size };
+    store.log('app', `TGDrive ${info.latest} downloaded and checked`, r.file);
+    emit('updates:progress', { phase: 'ready', received: r.size, total: r.size, percent: 100, file: r.file, kind });
+    return downloadedUpdate;
+  } catch (e) {
+    emit('updates:progress', { phase: e.cancelled ? 'cancelled' : 'error', error: e.message });
+    throw e;
+  } finally { updateDownload = null; }
+}
+
+/** Hand over to the new version and get out of its way.
+ *
+ *  Installed: unmount cleanly first (Setup replacing rclone's owner
+ *  mid-mount is how Explorer ends up with a red X), disconnect, then
+ *  start Setup with the flags electron-builder's own updater uses —
+ *  --updated so it keeps the existing install folder and mode, /S so
+ *  there's no wizard, --force-run so TGDrive comes back when it's
+ *  done — and quit at once, because Windows won't replace files a
+ *  running app holds open. Silent also means SmartScreen normally
+ *  stays out of it: the exe was fetched by TGDrive rather than a
+ *  browser, so it carries no mark of the web. "Normally" is the
+ *  honest word until the installer is code-signed.
+ *
+ *  Portable: nothing is installed and nothing pretends otherwise.
+ *  The new exe simply starts, and this copy closes — releasing the
+ *  single-instance lock first, or the new copy would politely hand
+ *  focus back to the old one and exit. */
+async function installDownloadedUpdate() {
+  const d = downloadedUpdate;
+  if (!d || !fs.existsSync(d.file)) throw new Error('The update is not downloaded yet.');
+  if ((await fsp.stat(d.file)).size !== d.size) throw new Error('The downloaded file changed on disk, so TGDrive will not run it. Download it again.');
+  emit('updates:progress', { phase: 'installing', kind: d.kind });
+  await mount.unmount().catch(() => {}); drive.mounted = false;
+  if (adapter) await adapter.disconnect().catch(() => {});
+  store.log('app', d.kind === 'portable' ? `Opening TGDrive ${d.version} and closing this copy` : `Installing TGDrive ${d.version}`);
+  const env = { ...process.env };
+  delete env.PORTABLE_EXECUTABLE_DIR; delete env.PORTABLE_EXECUTABLE_FILE;
+  const args = d.kind === 'portable' ? [] : ['--updated', '/S', '--force-run'];
+  const child = spawn(d.file, args, { detached: true, stdio: 'ignore', env, windowsHide: d.kind !== 'portable' });
+  child.on('error', (e) => store.log('error', 'Could not start the update', e.message));
+  child.unref();
+  app.releaseSingleInstanceLock();
+  quitting = true; quitCleanedUp = true; // cleanup already happened, above
+  app.quit();
+  return { installing: true };
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1180, height: 800, minWidth: 920, minHeight: 620, show: false,
@@ -215,17 +380,30 @@ async function reconnectSavedSession() {
   if (!secretData.session || !access().hasKey) return false;
   try {
     const k = userKey(); adapter = new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash, session: secretData.session });
+    drive._setLoading({ phase: 'connecting', done: 0, total: 0 });
     await adapter.connect();
     store.data.account = await adapter.currentUser();
     if (!store.data.account) { adapter = null; store.log('account', 'Saved session is no longer valid. Sign in again.'); return false; }
     store.save(); pushState();
-    await drive.refresh().catch((e) => store.log('error', 'Could not refresh the drive', e.message));
-    await engine.sweepBin().catch(() => {});
-    await engine.heartbeat().catch(() => {});
-    await startupSequence();
     startTimers();
+    // The window and the drive already have the cached folders and
+    // counts, so mount from those and let Telegram correct them in
+    // the background. Connecting must never hold the app hostage:
+    // every step here has a timeout in the adapter, and a failure is
+    // a log line, not a frozen window.
+    (async () => {
+      if (store.settings.mountOnStartup && mount.detect().ready) {
+        await mount.mount({ allowDownload: false }).then(() => { drive.mounted = true; pushState(); }).catch((e) => store.log('error', 'Automatic mount failed', e.message));
+      }
+      await drive.refresh().catch((e) => store.log('error', 'Could not refresh the drive', e.message));
+      pushState();
+      await engine.sweepBin().catch(() => {});
+      await engine.heartbeat().catch(() => {});
+      await engine.syncAll('start').catch(() => {});
+      pushState(); await preparePreviews().catch(() => {});
+    })().catch((e) => store.log('error', 'Startup work hit a problem', e.message));
     return true;
-  } catch (e) { adapter = null; store.log('error', 'Could not reconnect to Telegram', e.message); return false; }
+  } catch (e) { adapter = null; drive._setLoading(null); store.log('error', 'Could not reconnect to Telegram', e.message); pushState(); return false; }
 }
 
 function registerIpc() {
@@ -284,10 +462,12 @@ function registerIpc() {
   gated('drive:renameFolder', ({ id, name }) => drive.renameFolder(id, name));
   gated('drive:removeFolder', (id) => drive.removeFromDrive(id));
   gated('drive:restoreFolder', (channelId) => drive.restoreRemoved(channelId));
+  gated('drive:removeFolderForever', (channelId) => drive.removeForever(channelId));
   gated('index:save', () => drive.saveIndex());
   gated('index:check', () => drive.checkForChanges());
 
-  gated('sync:now', async () => { const r = await engine.syncAll('manual'); await drive.refresh().catch(() => {}); await drive.saveIndex().catch(() => {}); preparePreviews(); return r.map((x) => x.status); });
+  // Refresh first, so new phone folders exist; sync reuses its channel reads.
+  gated('sync:now', async () => { await drive.refresh().catch(() => {}); const r = await engine.syncAll('manual'); await drive.saveIndex().catch(() => {}); preparePreviews(); return r.map((x) => x.status); });
   gated('sync:folder', (id) => engine.syncFolder(id, 'manual'));
   gated('sync:addLocalFolder', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Choose a folder to sync' });
@@ -304,7 +484,7 @@ function registerIpc() {
   gated('bin:deleteForever', (id) => engine.deleteBinForever(id));
   gated('bin:empty', () => engine.emptyBin());
 
-  handle('settings:update', (patch) => { store.updateSettings(patch); applyAutoStart(); startTimers(); });
+  handle('settings:update', (patch) => { store.updateSettings(patch); applyAutoStart(); startTimers(); if ('checkUpdatesOnStart' in patch) startUpdateChecks(); });
   handle('settings:chooseCache', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], title: 'Choose the cache folder' });
     if (!canceled && filePaths[0]) store.updateSettings({ cachePath: filePaths[0] });
@@ -321,7 +501,22 @@ function registerIpc() {
     store.log('settings', enabled ? 'File encryption turned on for new uploads' : 'File encryption turned off (already-encrypted files still need the password)');
   });
 
-  gated('updates:check', () => checkForUpdates(app.getVersion()));
+  // Updates aren't behind the Telegram gate: a copy sitting on the
+  // key screen for a month still deserves its security fixes.
+  handle('updates:check', () => runUpdateCheck({ manual: true }));
+  handle('updates:dismiss', (version) => {
+    const info = updateState().info;
+    if (!info || info.latest !== version) return;
+    (store.data.updates || (store.data.updates = {})).dismissed = { version, at: Date.now() };
+    store.save();
+  });
+  handle('updates:download', () => downloadUpdate());
+  handle('updates:cancelDownload', () => { if (updateDownload) updateDownload.abort(); });
+  handle('updates:install', () => installDownloadedUpdate());
+  handle('updates:openDownloadFolder', () => {
+    if (!downloadedUpdate) throw new Error('Nothing has been downloaded yet.');
+    shell.showItemInFolder(downloadedUpdate.file);
+  });
   handle('app:openDataFolder', () => shell.openPath(app.getPath('userData')));
   handle('app:openExternal', (url) => {
     const allowed = /^https:\/\/(my\.telegram\.org|github\.com|winfsp\.dev|rclone\.org)\//.test(url)
@@ -348,9 +543,10 @@ app.whenReady().then(async () => {
   drive = new DriveService({ store, engine, getAdapter: () => adapter, getEncryptionPassword: () => secretData.encryptionPassword || null, cacheDir: cacheDir() });
   webdav = new WebDavServer({ drive, store, cacheDir: cacheDir() });
   mount = new DriveMount({ store, webdav, cacheDir: cacheDir(), toolsDir: path.join(app.getPath('userData'), 'tools'), onState: pushState });
+  drive.onLoading = pushState;
   engine.on('transfers', () => emit('transfers', engine.transfers));
   engine.on('state', pushState);
-  registerIpc(); createWindow(); createTray(); applyAutoStart();
+  registerIpc(); createWindow(); createTray(); applyAutoStart(); startUpdateChecks();
   nativeTheme.on('updated', pushState);
   store.log('app', `TGDrive v${app.getVersion()} started`);
   // A crash or a forced close can leave rclone holding a drive
@@ -369,7 +565,6 @@ app.whenReady().then(async () => {
     await reconnectSavedSession();
   }
   pushState();
-  if (store.settings.checkUpdatesOnStart && access().canRunTasks) checkForUpdates(app.getVersion()).then((r) => { if (r.status === 'update-available') emit('updates', r); });
 });
 
 app.on('window-all-closed', () => { if (quitting || !tray) app.quit(); }); // tray app: only Quit quits

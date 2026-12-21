@@ -17,6 +17,23 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { safeRelPath } = require('../core/rules');
+const { mimeForName } = require('../core/mediaNames');
+
+/** Telegram has no quota, but Windows needs a number, and "no number"
+ *  is why This PC showed Z: with no bar and no size at all. Used bytes
+ *  are always the real total from the listings. Available is honest
+ *  headroom rather than a pretend capacity: a constant 1 TiB beyond
+ *  whatever is used, so the total grows with the drive, the bar means
+ *  something, and Explorer never refuses a realistic copy for lack of
+ *  space. rclone's WebDAV backend does read these RFC 4331 properties
+ *  (it PROPFINDs the root for exactly them), and its VFS caches the
+ *  figure for --dir-cache-time — 30s in TGDrive's mount — so the size
+ *  follows changes within half a minute instead of freezing at mount. */
+const QUOTA_HEADROOM = 1024 ** 4; // 1 TiB
+function quotaFor(usedBytes) {
+  const used = Math.max(0, Number(usedBytes) || 0);
+  return { used, available: QUOTA_HEADROOM, total: used + QUOTA_HEADROOM };
+}
 
 const esc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
 const href = (parts) => '/' + parts.filter(Boolean).map(encodeURIComponent).join('/');
@@ -27,7 +44,8 @@ function propfindXml(items) {
     <D:propstat><D:prop>
       <D:displayname>${esc(it.name)}</D:displayname>
       <D:resourcetype>${it.isDir ? '<D:collection/>' : ''}</D:resourcetype>
-      ${it.isDir ? '' : `<D:getcontentlength>${it.size || 0}</D:getcontentlength>`}
+      ${it.isDir ? '' : `<D:getcontentlength>${it.size || 0}</D:getcontentlength><D:getcontenttype>${esc(it.mimeType || mimeForName(it.name))}</D:getcontenttype>`}
+      ${it.quota ? `<D:quota-used-bytes>${it.quota.used}</D:quota-used-bytes><D:quota-available-bytes>${it.quota.available}</D:quota-available-bytes>` : ''}
       <D:getlastmodified>${new Date(it.mtimeMs || Date.now()).toUTCString()}</D:getlastmodified>
       <D:creationdate>${new Date(it.mtimeMs || Date.now()).toISOString()}</D:creationdate>
     </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
@@ -120,16 +138,17 @@ class WebDavServer {
     if (req.method === 'GET' || req.method === 'HEAD') {
       const entry = this.drive.fileEntry(folder, rel);
       if (!entry) { res.writeHead(404); return res.end(); }
-      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': entry.size, 'Accept-Ranges': 'bytes', 'Last-Modified': new Date(entry.mtimeMs).toUTCString() }); return res.end(); }
+      const type = mimeForName(entry.relPath, entry.mimeType);
+      if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': entry.size, 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Last-Modified': new Date(entry.mtimeMs).toUTCString() }); return res.end(); }
       const buf = await this.drive.readFile(folder, entry);
       const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
       if (range && buf.length) {
         const start = range[1] ? Number(range[1]) : 0;
         const end = range[2] ? Math.min(Number(range[2]), buf.length - 1) : buf.length - 1;
-        res.writeHead(206, { 'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': Math.max(0, end - start + 1), 'Accept-Ranges': 'bytes' });
+        res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': Math.max(0, end - start + 1), 'Accept-Ranges': 'bytes' });
         return res.end(buf.subarray(start, end + 1));
       }
-      res.writeHead(200, { 'Content-Length': buf.length, 'Accept-Ranges': 'bytes' }); return res.end(buf);
+      res.writeHead(200, { 'Content-Length': buf.length, 'Content-Type': type, 'Accept-Ranges': 'bytes' }); return res.end(buf);
     }
 
     if (req.method === 'PUT') {
@@ -200,25 +219,25 @@ class WebDavServer {
   async _propfind(req, res, folderName, rel, depth) {
     const send = (items) => { const xml = propfindXml(items); res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Length': Buffer.byteLength(xml) }); res.end(xml); };
     if (!folderName) {
-      const root = { href: '/', name: 'TGDrive', isDir: true, mtimeMs: Date.now() };
+      const root = { href: '/', name: 'TGDrive', isDir: true, mtimeMs: Date.now(), quota: quotaFor(this.drive.stats ? this.drive.stats().bytes : 0) };
       if (!depth) return send([root]);
       // Root files belong in the drive listing, beside the folders.
       const rf = await this.drive.rootFolder().catch(() => null);
       const files = rf ? this.drive.rootListing().active : [];
       return send([root,
         ...this.store.data.folders.map((f) => ({ href: href([f.name]), name: f.name, isDir: true, mtimeMs: f.lastSyncAt || f.createdAt })),
-        ...files.map((f) => ({ href: href([f.relPath]), name: f.relPath, isDir: false, size: f.size, mtimeMs: f.mtimeMs }))]);
+        ...files.map((f) => ({ href: href([f.relPath]), name: f.relPath, isDir: false, size: f.size, mtimeMs: f.mtimeMs, mimeType: mimeForName(f.relPath, f.mimeType) }))]);
     }
     const folder = this.drive.folderByName(folderName);
     if (!folder && !rel) {
       const rf = await this.drive.rootFolder().catch(() => null);
       const entry = rf && this.drive.fileEntry(rf, folderName);
       if (!entry) { res.writeHead(404); return res.end(); }
-      return send([{ href: href([folderName]), name: folderName, isDir: false, size: entry.size, mtimeMs: entry.mtimeMs }]);
+      return send([{ href: href([folderName]), name: folderName, isDir: false, size: entry.size, mtimeMs: entry.mtimeMs, mimeType: mimeForName(entry.relPath, entry.mimeType) }]);
     }
     if (!folder) { res.writeHead(404); return res.end(); }
     const entry = rel ? this.drive.fileEntry(folder, rel) : null;
-    if (entry) return send([{ href: href([folderName, ...rel.split('/')]), name: rel.split('/').pop(), isDir: false, size: entry.size, mtimeMs: entry.mtimeMs }]);
+    if (entry) return send([{ href: href([folderName, ...rel.split('/')]), name: rel.split('/').pop(), isDir: false, size: entry.size, mtimeMs: entry.mtimeMs, mimeType: mimeForName(entry.relPath, entry.mimeType) }]);
     // A name that isn't there must say 404. Answering with an invented
     // directory is how rclone decides a new file already exists as a
     // folder, and then the copy has nowhere to go.
@@ -228,8 +247,8 @@ class WebDavServer {
     const { dirs, files } = this.drive.listDir(folder, rel);
     return send([self,
       ...dirs.map((d) => ({ href: href([folderName, ...(rel ? rel.split('/') : []), d]), name: d, isDir: true, mtimeMs: Date.now() })),
-      ...files.map((f) => ({ href: href([folderName, ...f.relPath.split('/')]), name: f.relPath.split('/').pop(), isDir: false, size: f.size, mtimeMs: f.mtimeMs })),
+      ...files.map((f) => ({ href: href([folderName, ...f.relPath.split('/')]), name: f.relPath.split('/').pop(), isDir: false, size: f.size, mtimeMs: f.mtimeMs, mimeType: mimeForName(f.relPath, f.mimeType) })),
     ]);
   }
 }
-module.exports = { WebDavServer, propfindXml };
+module.exports = { WebDavServer, propfindXml, quotaFor, QUOTA_HEADROOM };

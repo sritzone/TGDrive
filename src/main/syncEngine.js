@@ -11,7 +11,8 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { scanFolder, extractPart, writeDownloaded, hashFile } = require('./scanner');
 const { diffSync } = require('../core/syncDiff');
-const { foldChannel, foldMachines } = require('../core/metadata');
+const { foldMachines } = require('../core/metadata');
+const { mergeChannel, applyListing } = require('../core/listing');
 const { planChunks, validateParts } = require('../core/chunking');
 const { belongsInBin, partitionBin } = require('../core/rules');
 const { encryptBuffer, decryptBuffer, isEncrypted, randomRemoteName } = require('../core/cryptoBox');
@@ -29,6 +30,14 @@ class SyncEngine extends EventEmitter {
     const pw = this.getEncryptionPassword();
     for (const e of entries || []) if (e.encPath && pw) { try { e.relPath = decryptBuffer(Buffer.from(e.encPath, 'base64'), pw).toString('utf8'); } catch { /* wrong password */ } }
     return entries;
+  }
+  /** Hand the listing to DriveService when there is one (drive,
+   *  counts, cache together); counts alone when the engine runs bare. */
+  _adopt(folder, listing) {
+    if (this.onListing) return this.onListing(folder, listing);
+    this._reveal(listing.active); this._reveal(listing.binned);
+    this._mergeRemoteBin(folder, listing.binned);
+    return applyListing(folder, listing);
   }
   adapter() {
     const a = this.getAdapter();
@@ -99,11 +108,15 @@ class SyncEngine extends EventEmitter {
     const settings = this.store.settings;
     if (!folder.localPath) {
       // Drive-only folder: "sync" means re-read the channel so the drive
-      // and the counts are current. The DriveService does the full merge.
-      const { active } = foldChannel(await adapter.readChannel(folder.channelId));
-      folder.fileCount = active.length; folder.totalBytes = active.reduce((s,e)=>s+e.size,0);
+      // and the counts are current. The merge is the shared one — this
+      // branch used to count only TGDrive-captioned files, which is how
+      // a folder of 69 phone videos synced itself down to 0 files, 0 B.
+      const fresh = reason === 'start' && this.getListing && this.getListing(folder.id);
+      const listing = fresh && !fresh.cached && Date.now() - fresh.loadedAt < 120000
+        ? fresh // refresh just read it; asking Telegram again helps nobody
+        : this._adopt(folder, mergeChannel(await adapter.readChannel(folder.channelId), folder.channelId));
       folder.lastSyncAt = Date.now(); folder.lastError = null; this.store.data.lastSyncAt = Date.now(); this.store.save();
-      return { refreshed: active.length, uploaded:0, downloaded:0, recycled:0, conflicts:0, errors:[] };
+      return { refreshed: listing.active.length, uploaded:0, downloaded:0, recycled:0, conflicts:0, errors:[] };
     }
     const previous = this.store.data.manifests[id] || [];
     const summary = { uploaded: 0, downloaded: 0, recycled: 0, conflicts: 0, errors: [] };
@@ -113,7 +126,10 @@ class SyncEngine extends EventEmitter {
         adapter.readChannel(folder.channelId),
       ]);
       summary.errors.push(...errors.map((e) => `${e.path}: ${e.error}`));
-      const { active: remote, binned } = foldChannel(messages); this._reveal(remote); this._reveal(binned);
+      // Phone files are remote files too: a synced folder downloads
+      // them, and the counts include them, exactly as the drive does.
+      const before = mergeChannel(messages, folder.channelId);
+      const { active: remote, binned } = before; this._reveal(remote); this._reveal(binned);
       this._mergeRemoteBin(folder, binned);
       const plan = diffSync({ local, remote, previous, direction: folder.direction, conflictPolicy: settings.conflictPolicy });
 
@@ -138,7 +154,12 @@ class SyncEngine extends EventEmitter {
       // Rebuild the manifest from what's actually true now: a fresh scan
       // (cheap, hashes are cached) intersected with the channel state we
       // just created. Simpler and safer than patching entries by hand.
-      const after = foldChannel(await adapter.readChannel(folder.channelId)); this._reveal(after.active); this._reveal(after.binned);
+      // Nothing moved? Then the channel we already read is still the
+      // truth, and reading it again is just a slower sync.
+      const moved = plan.upload.length + plan.download.length + plan.recycle.length + plan.conflicts.length;
+      const after = moved ? mergeChannel(await adapter.readChannel(folder.channelId), folder.channelId) : before;
+      this._reveal(after.active); this._reveal(after.binned);
+      this._adopt(folder, after);
       const remoteByPath = new Map(after.active.map((e) => [e.relPath, e]));
       const { files: nowLocal } = await scanFolder(folder.localPath, { previous: [...previous, ...after.active] });
       const manifest = nowLocal.filter((l) => remoteByPath.has(l.relPath)).map((l) => {
@@ -147,9 +168,7 @@ class SyncEngine extends EventEmitter {
       });
       // Download-only folders may hold remote files we chose not to fetch
       // yet; keep them known so they don't look brand new every time.
-      this.store.data.manifests[id] = manifest;
-      folder.fileCount = after.active.length;
-      folder.totalBytes = after.active.reduce((s, e) => s + e.size, 0);
+      this.store.data.manifests[id] = manifest; // counts came with the listing, above
       folder.lastSyncAt = Date.now(); folder.lastError = summary.errors[0] || null;
       this.store.data.lastSyncAt = Date.now();
       this.store.log('sync', `Synced "${folder.name}": ${summary.uploaded} up, ${summary.downloaded} down, ${summary.recycled} to Recycle Bin${summary.conflicts ? `, ${summary.conflicts} conflicts` : ''}`, summary.errors.join('\n') || null);

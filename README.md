@@ -28,11 +28,11 @@ Your files travel from your computer straight to your Telegram account — and t
 
 | | |
 |---|---|
-| [**⬇ TGDrive Setup**](https://github.com/sritzone/TGDrive/releases/download/v0.1.0/TGDrive-Setup-0.1.0.exe) | **Recommended.** Installs TGDrive with Desktop and Start Menu shortcuts, starts with Windows, and mounts your drive on its own. |
-| [**⬇ TGDrive Portable**](https://github.com/sritzone/TGDrive/releases/download/v0.1.0/TGDrive-Portable-0.1.0.exe) | Runs without installing anything. Settings and your session still live in your Windows user profile, so it's portable in the "no installer" sense, not the "USB stick" one. |
+| [**⬇ TGDrive Setup**](https://github.com/sritzone/TGDrive/releases/latest) | **Recommended.** Installs TGDrive with Desktop and Start Menu shortcuts, starts with Windows, and mounts your drive on its own. |
+| [**⬇ TGDrive Portable**](https://github.com/sritzone/TGDrive/releases/latest) | Runs without installing anything. Settings and your session still live in your Windows user profile, so it's portable in the "no installer" sense, not the "USB stick" one. |
 | [**📦 See all releases**](https://github.com/sritzone/TGDrive/releases) | Every version in one list, newest first — release notes, dates, and the files under Assets. Handy if you want an older build. |
 
-Those buttons download the file straight away. The [latest release](https://github.com/sritzone/TGDrive/releases/latest) page has the release notes and the same files under Assets, with the version in the filename, and both are the same app — the installer is simply the one that remembers to start with your PC. The version you're running sits at the bottom of Settings, and TGDrive can check GitHub for a newer one whenever you ask.
+Both buttons open the [latest release](https://github.com/sritzone/TGDrive/releases/latest), where the files sit under Assets with the version in the filename. Both are the same app — the installer is simply the one that remembers to start with your PC. The version you're running sits at the bottom of Settings, and you shouldn't have to go looking for a newer one: TGDrive checks GitHub on every launch and every six hours after that, sends a Windows notification when a release is out, and offers the update in a popup with the release notes. **Update now** downloads the new Setup from that release, checks the file arrived whole, installs it quietly, and brings TGDrive back updated. A portable copy can't replace itself, so it downloads the new exe beside itself and opens that instead. Please take updates when they come — an old version keeps bugs and security issues the new one already fixes.
 
 Two things worth knowing before the first run, neither of them alarming:
 
@@ -66,7 +66,7 @@ Three decisions shape everything else in the app:
 
 | Capability | How TGDrive handles it |
 |---|---|
-| **Folders** | Each top-level folder is a private Telegram channel. Make a folder in TGDrive and the channel appears; make a private channel on your phone and the folder shows up. Renames travel both ways, and removing a folder from the drive never destroys its channel. |
+| **Folders** | Each top-level folder is a private Telegram channel. Make a folder in TGDrive and the channel appears; make a private channel on your phone and the folder shows up. Renames travel both ways, Removing a folder from the drive keeps its channel and files, and you can put it back anytime; only Remove forever, behind its own confirm, deletes the channel itself. |
 | **Recycle Bin** | Deleting a file doesn't delete anything on Telegram. It lands in the bin for 30 days, where you can restore it, delete it forever, or empty the bin yourself. Empty files, `.tmp` files, Office lock files, and `desktop.ini` skip the bin entirely. |
 | **Folder sync** | Point TGDrive at a folder on your PC and it'll keep it matched with a channel — up, down, or both — on a schedule. SHA-256 hashes from the last sync let it tell "I deleted it here" apart from "another machine added it", and when both sides changed a file, it keeps both copies by default. |
 | **Big files** | Anything past Telegram's per-file ceiling uploads in parts (1.9 GB at most per part) and stitches itself back together on download, checksum verified. |
@@ -126,7 +126,7 @@ The pair lives on your computer beside your session, encrypted where Windows all
 
 ## Status — what's proven, and what isn't
 
-TGDrive has had a real run on Windows: key entry, QR sign-in through the cloud-password step, rclone downloading itself and mounting a drive, folders being created and removed correctly, and the Setup and Portable executables building cleanly. The logic underneath — bin rules, sync diffs, file parts, encryption, WebDAV, letter fallback, the access gate, update checks — carries 45 passing tests.
+TGDrive has had a real run on Windows: key entry, QR sign-in through the cloud-password step, rclone downloading itself and mounting a drive, folders being created and removed correctly, and the Setup and Portable executables building cleanly. The logic underneath — bin rules, sync diffs, file parts, encryption, WebDAV, letter fallback, the access gate, update checks and download verification — carries 68 passing tests.
 
 Large uploads, encryption on real files, and two computers sharing one drive still need their turn on real hardware, and [TESTING.md](TESTING.md) says exactly which is which. That's why the version starts with a zero.
 
@@ -135,7 +135,7 @@ One calm piece of advice: TGDrive treats deletions carefully, but it's young sof
 ## FAQ
 
 **Is this unlimited storage?**
-Telegram doesn't publish a simple cap for personal files, and TGDrive doesn't invent one — Explorer shows a very large drive because Windows wants a number. Use your account sensibly and within Telegram's terms; abuse is how accounts get restricted.
+Telegram doesn't publish a simple cap for personal files, and TGDrive doesn't invent one — Explorer shows exactly how much you've used, plus a terabyte of headroom that grows with the drive, because Windows wants a number and Telegram doesn't give one. Use your account sensibly and within Telegram's terms; abuse is how accounts get restricted.
 
 **Does TGDrive read my chats or Saved Messages?**
 No. It reads private broadcast channels only, and there's no chat import to turn on by accident.
@@ -170,7 +170,7 @@ npm run check    # syntax-check every JavaScript file
 npm run dist     # NSIS installer + portable .exe in dist/
 ```
 
-There's no build key and there are no secrets to configure: the app contains no `api_id` or `api_hash`, so `npm run dist` works from a plain clone, and there's nothing in the result for anyone to extract. The access gate lives in `src/core/accessGate.js`, and the main process checks it in front of every task — mounting, sync, uploads, downloads, the index, Recycle Bin actions, update checks, timers, and the tray included. The renderer only explains the rule; it isn't trusted to enforce it.
+There's no build key and there are no secrets to configure: the app contains no `api_id` or `api_hash`, so `npm run dist` works from a plain clone, and there's nothing in the result for anyone to extract. The access gate lives in `src/core/accessGate.js`, and the main process checks it in front of every task — mounting, sync, uploads, downloads, the index, Recycle Bin actions, timers, and the tray included. Update checks sit outside the gate on purpose, because a copy waiting on the key screen still deserves its security fixes. The renderer only explains the rule; it isn't trusted to enforce it.
 
 Cutting a release — version bump, build, test, publish — is written down in [RELEASING.md](RELEASING.md).
 

@@ -8,7 +8,7 @@ let loginTab = 'qr';          // 'qr' | 'phone', on the sign-in page only
 let changeKey = false;        // true while page 1 is shown to replace a saved key
 let qr = null, qrBusy = false, qrStarted = false, loginError = null, phoneBusy = false, keyBusy = false;
 let keyDraft = { apiId: '', apiHash: '' }, keyErrors = {}, phoneDraft = '';
-let machines = null, cacheInfo = null, updateInfo = null;
+let machines = null, cacheInfo = null;
 const busy = new Set();
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -42,7 +42,7 @@ async function act(key, fn, doneMsg) {
 const spinning = (key, label) => busy.has(key) ? `<span class="spin"></span> ${label}` : label;
 
 function applyTheme() {
-  const a = S?.settings?.appearance || 'system';
+  const a = S?.settings?.appearance || 'dark';
   document.documentElement.dataset.theme = a === 'system' ? (S?.systemDark ? 'dark' : 'light') : a;
 }
 
@@ -98,6 +98,7 @@ function drivePage() {
     <div class="grow drive-body">
       <div class="row wrap"><h1>TGDrive (${esc(m.letter)})</h1>
         ${m.mounted ? `<span class="pill ok">● Mounted · ${esc(m.letter)}</span>` : '<span class="pill grey">Not mounted</span>'}
+        ${S.loading ? `<span class="pill"><span class="spin"></span> ${S.loading.phase === 'connecting' ? 'Connecting to Telegram…' : `Loading folders${S.loading.total ? ` ${S.loading.done}/${S.loading.total}` : ''}…`}</span>` : ''}
         ${S.syncing.length ? '<span class="pill"><span class="spin"></span> Syncing</span>' : ''}</div>
       <div class="drive-status">${status}</div>
       <div class="row drive-usage"><b>${fmtBytes(st.bytes)}</b><span class="muted">on Telegram</span><span class="grow"></span><span class="pill">Unlimited</span></div>
@@ -148,7 +149,8 @@ function foldersCard() {
     ${S.removedFolders.length ? `<h3 style="margin-top:20px">Removed from this drive</h3>
       <p class="muted small card-sub">Still on Telegram, files and all.</p>
       ${S.removedFolders.map((r) => `<div class="list-row"><div class="folder-ic">🗂</div><div class="grow"><b>${esc(r.name)}</b><div class="small muted">Removed ${ago(r.removedAt)}</div></div>
-        <button class="btn" data-restore-folder="${esc(r.channelId)}">Put it back</button></div>`).join('')}` : ''}
+        <button class="btn" data-restore-folder="${esc(r.channelId)}">Put it back</button>
+        <button class="btn danger" data-remove-forever="${esc(r.channelId)}">Remove forever</button></div>`).join('')}` : ''}
   </section>`;
 }
 
@@ -268,7 +270,7 @@ function bindSlider(id, stops, label, save) {
  *  of a dropdown that says nothing. "Same as Windows" is split down
  *  the middle because that's literally what it does. */
 function appearanceCard() {
-  const current = S.settings.appearance || 'system';
+  const current = S.settings.appearance || 'dark';
   const option = (value, label, icon) => `
     <button type="button" class="theme-card ${current === value ? 'on' : ''}" data-appearance="${value}"
       aria-pressed="${current === value}" title="${label}">
@@ -330,6 +332,29 @@ function settingsFooter() {
   </div>`;
 }
 
+
+/** Updates get their own quiet card: what you're running, what
+ *  GitHub has, and the button that fixes any difference. */
+function updatesCard() {
+  const u = S.updates || {}, info = u.info, s = S.settings;
+  const available = info?.status === 'update-available';
+  const status = available
+    ? `<b>Version ${esc(info.latest)} is available.</b> <span class="muted">Old versions can keep bugs and security issues that are already fixed.</span>`
+    : info?.status === 'up-to-date' ? '<span class="pill ok">Up to date</span>'
+    : info?.message ? `<span class="muted">${esc(info.message)}</span>`
+    : '<span class="muted">Not checked yet this run.</span>';
+  return `<section class="card"><h2>Updates</h2>
+    <div class="setting"><div class="grow">
+      <b>TGDrive ${esc(S.version)}</b>${u.kind === 'portable' ? ' <span class="pill grey">Portable</span>' : ''}
+      <div class="small" style="margin-top:3px">${status}</div>
+      ${u.lastCheckedAt ? `<div class="muted small">Last checked ${ago(u.lastCheckedAt)}.</div>` : ''}
+    </div>
+    ${available ? '<button class="btn primary" id="updateOpen">Update</button>' : ''}
+    <button class="btn" id="checkUpdates">${spinning('updates', 'Check now')}</button></div>
+    ${toggle('checkUpdatesOnStart', 'Check for updates automatically', 'On launch, then every six hours. A notification and a popup when one is out.', s.checkUpdatesOnStart)}
+  </section>`;
+}
+
 function settingsPage() {
   const s = S.settings;
   return `
@@ -375,16 +400,15 @@ function settingsPage() {
          <button class="btn primary" id="encryptionOn">Turn encryption on</button>`}
   </section>
 
+  ${updatesCard()}
+
   <section class="card"><h2>Account and data</h2>
     <p class="muted small">Signed in as <b>${esc([S.account.firstName, S.account.lastName].filter(Boolean).join(' ') || S.account.username || '')}</b>${S.account.username ? ' (@' + esc(S.account.username) + ')' : ''}.
       Index ${S.stats.indexRevision}.</p>
-    ${toggle('checkUpdatesOnStart', 'Check for updates at startup', '', s.checkUpdatesOnStart)}
     <div class="row wrap" style="margin-top:14px">
       <button class="btn" id="saveIndex">${spinning('index', 'Save index to Telegram now')}</button>
       <button class="btn" id="openData">Open data folder</button>
-      <button class="btn" id="checkUpdates">${spinning('updates', 'Check for updates')}</button>
     </div>
-    ${updateInfo ? `<p class="small" style="margin-top:12px">${updateInfo.status === 'update-available' ? `<b>Version ${esc(updateInfo.latest)} is out.</b> <a href="#" id="updateLink">Download it</a>` : esc(updateInfo.message || '')}</p>` : ''}
   </section>
 
   ${settingsFooter()}`;
@@ -395,7 +419,7 @@ function logPage() {
   return `<section class="card"><div class="row between"><div><h2>Activity log</h2>
     <p class="muted small card-sub">Newest first.</p></div>
     <div class="row"><button class="btn" id="exportLog">Export…</button><button class="btn danger" id="clearLog">Clear</button></div></div>
-    <div class="log" style="margin-top:14px">${S.activity.length ? S.activity.map((a) =>
+    <div class="log" style="margin-top:14px">${S.activity.length ? S.activity.slice(0, 200).map((a) =>
       `<span class="t">${new Date(a.at).toLocaleString()}</span> <span class="${a.type === 'error' ? 'err' : 'k'}">[${esc(a.type)}]</span> ${esc(a.message)}${a.detail ? '\n    <span class="t">' + esc(a.detail) + '</span>' : ''}`).join('\n')
       : 'Nothing logged yet.'}</div></section>`;
 }
@@ -520,6 +544,136 @@ function confirmModal(title, body, actionLabel) {
   });
 }
 
+
+// ---------- update popup ----------
+// One popup, four moments: the offer, the download, a problem, and
+// (portable only) the finished file. An installed copy goes straight
+// from a verified download to installing, because "Update now"
+// shouldn't need a second yes.
+
+/** Release notes arrive from GitHub, so they're text first and
+ *  formatting second. Everything is escaped before a single tag of
+ *  ours goes in; headings, bullets, bold, and code are the whole
+ *  vocabulary, and links keep their words but lose their targets. */
+function notesHtml(text) {
+  const inline = (t) => esc(t)
+    .replace(/\[([^\]]+)\]\([^)\s]+\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out = []; let list = null;
+  const flush = () => { if (list) { out.push(`<ul>${list.join('')}</ul>`); list = null; } };
+  for (const raw of String(text || '').replace(/\r/g, '').split('\n')) {
+    const line = raw.trim();
+    if (!line || /^```/.test(line) || /^-{3,}$/.test(line)) { flush(); continue; }
+    const h = line.match(/^#{1,6}\s+(.*)/);
+    const b = line.match(/^[-*•]\s+(.*)/);
+    if (h) { flush(); out.push(`<h4>${inline(h[1])}</h4>`); }
+    else if (b) { (list || (list = [])).push(`<li>${inline(b[1])}</li>`); }
+    else { flush(); out.push(`<p>${inline(line)}</p>`); }
+  }
+  flush();
+  return out.join('') || '<p class="muted">No release notes this time.</p>';
+}
+
+let updateStage = null; // { phase, error, progress } while the popup is up
+
+function showUpdatePopup() {
+  const info = S?.updates?.info;
+  if (!info || info.status !== 'update-available') return;
+  if ($('#modal').innerHTML) {
+    // A login code or a confirm is mid-sentence. Wait for it rather
+    // than replacing it — the update will still be there.
+    clearInterval(showUpdatePopup._wait);
+    showUpdatePopup._wait = setInterval(() => { if (!$('#modal').innerHTML) { clearInterval(showUpdatePopup._wait); showUpdatePopup(); } }, 800);
+    return;
+  }
+  updateStage = S.updates.downloaded?.version === info.latest && S.updates.kind === 'portable'
+    ? { phase: 'ready' } : { phase: 'offer' };
+  renderUpdatePopup();
+}
+
+function renderUpdatePopup() {
+  const info = S.updates.info, kind = S.updates.kind;
+  const asset = kind === 'portable' ? info.assets?.portable : info.assets?.setup;
+  const canSelfUpdate = kind !== 'dev' && !!asset;
+  const date = info.publishedAt ? new Date(info.publishedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' }) : '';
+  const st = updateStage || { phase: 'offer' };
+  let body = '', actions = '';
+
+  if (st.phase === 'downloading' || st.phase === 'installing') {
+    const p = st.progress || { received: 0, total: asset?.size || 0, percent: 0 };
+    body = st.phase === 'installing'
+      ? `<div class="update-progress"><div class="bar"><i style="width:100%"></i></div>
+         <p class="muted small"><span class="spin"></span> Installing. TGDrive closes now and comes back on ${esc(info.latest)} — the drive remounts itself.</p></div>`
+      : `<div class="update-progress"><div class="bar"><i id="updBar" style="width:${p.percent}%"></i></div>
+         <p class="muted small" id="updText">${p.percent}% · ${fmtBytes(p.received)} of ${fmtBytes(p.total)}</p></div>`;
+    actions = st.phase === 'downloading' ? '<button class="btn" id="updCancel">Cancel download</button>' : '';
+  } else if (st.phase === 'ready') {
+    body = `<p class="muted">TGDrive ${esc(info.latest)} is downloaded and checked, next to this copy. A portable copy can't replace itself, so the new one opens and this one closes — delete the old exe whenever you like.</p>`;
+    actions = `<button class="btn" id="updFolder">Open folder</button>
+      <button class="btn" id="updLater">Later</button>
+      <button class="btn primary" id="updInstall">Open the new version</button>`;
+  } else {
+    body = `${st.error ? `<p class="update-err">${esc(st.error)}</p>` : ''}
+      <p class="update-why">Please update. Staying on an old version can leave bugs and security issues on your PC that the new one already fixes.</p>
+      <div class="update-notes">${notesHtml(info.notes)}</div>
+      ${kind === 'dev' ? '<p class="muted small">This is a development copy, so TGDrive won\'t install over it.</p>'
+        : !asset ? '<p class="muted small">That release doesn\'t carry the file this copy needs, so the download has to happen on GitHub.</p>'
+        : kind === 'portable' ? `<p class="muted small">${esc(asset.name)} · ${fmtBytes(asset.size)}, saved beside this copy.</p>`
+        : `<p class="muted small">${esc(asset.name)} · ${fmtBytes(asset.size)}. TGDrive downloads it, checks it, closes for a moment, and comes back updated.</p>`}`;
+    actions = `<button class="auth-quiet grow-left" id="updGithub">What's new on GitHub</button>
+      <button class="btn" id="updLater">Later</button>
+      ${canSelfUpdate ? `<button class="btn primary" id="updNow">${st.error ? 'Try again' : 'Update now'}</button>`
+                      : '<button class="btn primary" id="updGithub2">Open release page</button>'}`;
+  }
+
+  $('#modal').innerHTML = `<div class="overlay"><div class="modal update-modal" role="dialog" aria-modal="true" aria-label="Update available">
+    <div class="update-head">
+      <img src="../../assets/logo.png" alt="">
+      <div><h2>Update available</h2>
+      <div class="update-versions"><span>${esc(S.version)}</span><span class="update-arrow">→</span><b>${esc(info.latest)}</b>
+      ${date ? `<span class="muted small">· ${esc(date)}</span>` : ''}</div></div>
+    </div>
+    ${body}
+    ${actions ? `<div class="update-actions">${actions}</div>` : ''}
+  </div></div>`;
+
+  const close = () => { $('#modal').innerHTML = ''; updateStage = null; render(); };
+  const later = $('#updLater');
+  if (later) later.onclick = async () => { await api.dismissUpdate(info.latest); close(); };
+  for (const id of ['updGithub', 'updGithub2']) { const b = $('#' + id); if (b) b.onclick = () => api.openExternal(info.releaseUrl); }
+  const cancel = $('#updCancel');
+  if (cancel) cancel.onclick = () => { cancel.disabled = true; api.cancelUpdateDownload(); };
+  const folder = $('#updFolder');
+  if (folder) folder.onclick = () => api.openUpdateFolder();
+  const install = $('#updInstall');
+  if (install) install.onclick = () => runUpdateInstall();
+  const now = $('#updNow');
+  if (now) { now.focus(); now.onclick = () => runUpdateDownload(kind); }
+}
+
+async function runUpdateDownload(kind) {
+  updateStage = { phase: 'downloading', progress: { received: 0, total: 0, percent: 0 } };
+  renderUpdatePopup();
+  const r = await api.downloadUpdate();
+  if (!r.ok) {
+    // A cancel the user asked for isn't an error worth dressing up.
+    updateStage = /cancelled/i.test(r.error) ? { phase: 'offer' } : { phase: 'offer', error: r.error };
+    renderUpdatePopup();
+    return;
+  }
+  if (kind === 'portable') { updateStage = { phase: 'ready' }; renderUpdatePopup(); return; }
+  runUpdateInstall();
+}
+
+async function runUpdateInstall() {
+  updateStage = { phase: 'installing' };
+  renderUpdatePopup();
+  const r = await api.installUpdate();
+  if (r && !r.ok) { updateStage = { phase: 'offer', error: r.error }; renderUpdatePopup(); }
+  // Success needs no handling: the app is already on its way out.
+}
+
 function on(id, event, fn) { const el = document.getElementById(id); if (el) el.addEventListener(event, fn); }
 const click = (id, fn) => on(id, 'click', fn);
 
@@ -613,8 +767,16 @@ function bind() {
     const r = await act('changes', () => api.checkChanges());
     if (r) toast(r.changed ? `Another computer made changes (index ${r.revision}). You're up to date now.` : 'Nothing new from your other computers.');
   });
-  click('checkUpdates', async () => { updateInfo = await act('updates', () => api.checkUpdates()); render(); });
-  click('updateLink', (e) => { e.preventDefault(); if (updateInfo?.url) api.openExternal(updateInfo.url); });
+  click('checkUpdates', async () => {
+    const r = await act('updates', () => api.checkUpdates());
+    if (!r) return;
+    // An available update already opened its popup from the main
+    // process; the quiet answers just need saying out loud once.
+    if (r.status === 'up-to-date') toast(`TGDrive ${S.version} is up to date.`);
+    else if (r.status !== 'update-available') toast(r.message || 'Could not check for updates.');
+    render();
+  });
+  click('updateOpen', () => showUpdatePopup());
 
   // folders (Drive page) and sync page
   on('autoSync', 'change', (e) => api.updateSettings({ autoSync: e.target.checked }));
@@ -647,6 +809,12 @@ function bind() {
     }
   });
   document.querySelectorAll('[data-restore-folder]').forEach((b) => b.onclick = () => act('folder', () => api.restoreFolder(b.dataset.restoreFolder), 'Folder is back on the drive.'));
+  document.querySelectorAll('[data-remove-forever]').forEach((b) => b.onclick = async () => {
+    const r = S.removedFolders.find((x) => String(x.channelId) === b.dataset.removeForever);
+    if (await confirmModal(`Remove "${r.name}" forever?`, 'This deletes the Telegram channel and every file in it, for good. There is no undo and no Recycle Bin for this one.', 'Remove forever')) {
+      await act('folder', () => api.removeFolderForever(r.channelId), 'Removed forever.');
+    }
+  });
 
   // recycle bin
   document.querySelectorAll('[data-bin-restore]').forEach((b) => b.onclick = () => act('bin', () => api.restoreBin(b.dataset.binRestore), 'File restored.'));
@@ -682,7 +850,7 @@ function bind() {
   click('howToUseVideo', () => { if (S.help?.howToUseVideoUrl) api.openExternal(S.help.howToUseVideoUrl); });
   click('signOut', async () => {
     if (await confirmModal('Sign out of TGDrive?', 'This computer forgets the session and API key. Your files stay on Telegram.', 'Sign out')) {
-      machines = null; updateInfo = null; page = 'drive'; changeKey = false; loginTab = 'qr'; qr = null; qrStarted = false; keyDraft = { apiId: '', apiHash: '' }; keyErrors = {}; phoneDraft = ''; loginError = null;
+      machines = null; page = 'drive'; changeKey = false; loginTab = 'qr'; qr = null; qrStarted = false; keyDraft = { apiId: '', apiHash: '' }; keyErrors = {}; phoneDraft = ''; loginError = null;
       await act('auth', () => api.signOut());
     }
   });
@@ -703,6 +871,17 @@ api.on('state', (s) => {
 api.on('transfers', (t) => { if (S) { S.transfers = t; if ((page === 'sync' || page === 'drive') && S.access.canRunTasks && !$('#modal').innerHTML) render(); } });
 api.on('auth:prompt', promptModal);
 api.on('auth:qr', (q) => { qr = q; if (loginTab === 'qr' && !changeKey && !$('#modal').innerHTML) render(); });
-api.on('updates', (u) => { updateInfo = u; toast(`TGDrive ${u.latest} is available.`); render(); });
+api.on('updates', (u) => {
+  if (!S) return;
+  S.updates = { info: u.info, lastCheckedAt: u.lastCheckedAt, kind: u.kind, downloaded: u.downloaded };
+  if (u.showPopup) showUpdatePopup(); else if (!$('#modal').innerHTML) render();
+});
+api.on('updates:progress', (p) => {
+  if (!updateStage || updateStage.phase !== 'downloading' || p.phase !== 'downloading') return;
+  updateStage.progress = p;
+  const bar = $('#updBar'), text = $('#updText');
+  if (bar) bar.style.width = `${p.percent}%`;
+  if (text) text.textContent = `${p.percent}% · ${fmtBytes(p.received)} of ${fmtBytes(p.total)}`;
+});
 
 api.getState().then((r) => { S = r.data; render(); });

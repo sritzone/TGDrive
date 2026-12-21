@@ -8,13 +8,14 @@ const { clampChunkBytes } = require('../core/chunking');
 const { clampCacheGB } = require('../core/choices');
 
 const SETTINGS_VERSION = 2;
+const LOG_LIMIT = 200; // newest 200 entries; the Log page stays a page, not an archive
 // These used to be toggles. Now they simply happen, so the fields are
 // dropped wherever they turn up: old files, renderer patches, anywhere.
 const ALWAYS_ON_FIELDS = ['syncOnStart', 'minimizeToTray', 'closeToTray', 'preloadThumbnails'];
 
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
-  appearance: 'system',           // system | light | dark
+  appearance: 'dark',             // dark | light | system — new installs start dark; a saved choice always wins
   autoSyncMinutes: 15,            // 0 = manual only
   // The only two startup choices in the UI. Both start on: the PC
   // starts TGDrive, and TGDrive mounts the drive. Everything around
@@ -68,10 +69,10 @@ class Store {
     this.data = this._load();
   }
   _load() {
-    const base = { indexRevision: 0, removedFolders: [], virtualDirs: {}, settings: migrateSettings(), folders: [], manifests: {}, bin: [], activity: [], account: null, api: null, machineId: crypto.randomUUID(), lastSyncAt: null };
+    const base = { indexRevision: 0, removedFolders: [], virtualDirs: {}, settings: migrateSettings(), folders: [], manifests: {}, bin: [], activity: [], account: null, api: null, machineId: crypto.randomUUID(), lastSyncAt: null, updates: {} };
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      return { ...base, ...raw, settings: migrateSettings(raw.settings || {}) };
+      return { ...base, ...raw, settings: migrateSettings(raw.settings || {}), activity: (Array.isArray(raw.activity) ? raw.activity : []).slice(0, LOG_LIMIT) };
     } catch { return base; }
   }
   save() {
@@ -95,7 +96,7 @@ class Store {
   }
   log(type, message, detail) {
     this.data.activity.unshift({ id: crypto.randomUUID(), at: Date.now(), type, message, detail: detail || null });
-    this.data.activity = this.data.activity.slice(0, 1000);
+    this.data.activity = this.data.activity.slice(0, LOG_LIMIT);
     this.save();
   }
   folder(id) {
@@ -105,4 +106,4 @@ class Store {
     return this.data.folders.find((f) => f.id === id) || null;
   }
 }
-module.exports = { Store, DEFAULT_SETTINGS, SETTINGS_VERSION, migrateSettings };
+module.exports = { Store, DEFAULT_SETTINGS, SETTINGS_VERSION, LOG_LIMIT, migrateSettings };
