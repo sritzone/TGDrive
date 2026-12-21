@@ -107,11 +107,18 @@ becomes a 429 to rclone and a plain sentence in the log, and a 403
 
 ## Known limits of v0.1.0
 
-1. **Reads buffer the whole file.** `GET` downloads every part from
-   Telegram before answering, so opening a 3 GB video from the drive
-   will feel like a download, because it is one. GramJS can iterate
-   download chunks; wiring that through `Range` requests is the single
-   biggest improvement available.
+1. **First thumbnails still cost a few seconds.** Reads are real range
+   reads now: a `Range` request fetches only the 512 KB blocks it
+   touches (GramJS `iterDownload`, aligned by us because the library's
+   own condition accepts offsets Telegram won't), blocks live in a
+   disk cache keyed by file version, and rclone's read chunk starts at
+   one block instead of 32 MB. A folder of sixty-nine videos therefore
+   costs a few blocks per video the first time and nothing from
+   Telegram the second, where it used to cost every video whole, every
+   time. It isn't instant — Windows still has to decode a frame per
+   file, and a slow connection is a slow connection. Encrypted files
+   stay whole-file, since AES-GCM can't decrypt a range and plaintext
+   doesn't belong in a disk cache.
 2. **Encryption also passes through memory**, since a file is encrypted
    whole before it's split into parts. Fine for documents, painful for
    huge media.

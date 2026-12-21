@@ -69,7 +69,7 @@ class Store {
     this.data = this._load();
   }
   _load() {
-    const base = { indexRevision: 0, removedFolders: [], virtualDirs: {}, settings: migrateSettings(), folders: [], manifests: {}, bin: [], activity: [], account: null, api: null, machineId: crypto.randomUUID(), lastSyncAt: null, updates: {} };
+    const base = { indexRevision: 0, removedFolders: [], forgottenChannels: [], virtualDirs: {}, settings: migrateSettings(), folders: [], manifests: {}, bin: [], activity: [], account: null, api: null, machineId: crypto.randomUUID(), lastSyncAt: null, updates: {} };
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       return { ...base, ...raw, settings: migrateSettings(raw.settings || {}), activity: (Array.isArray(raw.activity) ? raw.activity : []).slice(0, LOG_LIMIT) };

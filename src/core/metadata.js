@@ -59,7 +59,12 @@ function foldChannel(messages) {
       if (cur && meta.version >= cur.version) { cur.binned = true; cur.deletedAt = meta.deletedAt || msg.dateMs || Date.now(); cur.tombstoneMessageId = msg.id; }
       continue;
     }
-    if (!cur || meta.version > cur.version || (meta.version === cur.version && cur.binned)) {
+    // Same path and version but a different file id is a re-copy of a
+    // file whose first upload never got confirmed (the channel read
+    // threw, rclone tried again). The newer upload is the file now;
+    // merging its parts into the old id would leave a listing that
+    // matches neither attempt.
+    if (!cur || meta.version > cur.version || (meta.version === cur.version && (cur.binned || String(meta.fileId) !== String(cur.fileId)))) {
       files.set(meta.relPath, { ...meta, binned: false, deletedAt: null, parts: [{ index: meta.partIndex, messageId: msg.id, length: meta.partLength != null ? meta.partLength : meta.size }] });
     } else if (meta.version === cur.version) {
       const existing = cur.parts.findIndex((p) => p.index === meta.partIndex);

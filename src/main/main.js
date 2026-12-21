@@ -3,7 +3,7 @@
  *  renderer is allowed to touch. All Telegram work stays here; the
  *  renderer never sees a session string, an API hash, or a password
  *  it didn't just type. */
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, safeStorage, nativeTheme, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, safeStorage, nativeTheme, Notification, powerMonitor } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -61,7 +61,7 @@ function state() {
     removedFolders: store.data.removedFolders || [],
     bin: store.data.bin, activity: store.data.activity,
     transfers: engine.transfers, syncing: [...engine.running.keys()],
-    stats: drive.stats(), loading: drive.loading, mount: { mounted: mount.mounted, letter: mount.letter || store.settings.driveMount.letter, detect: mount.detect(), ...mount.status() },
+    stats: drive.stats(), loading: drive.loading, connection: adapter && adapter.connectionState ? adapter.connectionState() : { state: 'offline' }, loadError: drive.loadError, mount: { mounted: mount.mounted, letter: mount.letter || store.settings.driveMount.letter, detect: mount.detect(), ...mount.status() },
     cachePath: cacheDir(), dataPath: app.getPath('userData'),
     encryptionReady: !!secretData.encryptionPassword,
     systemDark: nativeTheme.shouldUseDarkColors,
@@ -81,20 +81,27 @@ function askUser(kind, hint) {
 }
 
 /** Icons and thumbnails prepare themselves in the background.
- *  There's no toggle and no button anymore; existing previews are
- *  skipped, one run at a time, and a file that won't read is simply
- *  left for Explorer to fetch the slow way. */
+ *  The old version downloaded whole images into a previews folder
+ *  that nothing ever read — bandwidth spent, Explorer none the
+ *  wiser. This warms the real read cache instead: small images
+ *  whole, videos by their head and tail blocks, which is what a
+ *  thumbnail actually seeks to. One file at a time, under the same
+ *  concurrency cap Explorer uses, and a file that won't read is
+ *  simply left for Explorer to fetch itself. Cached blocks make
+ *  later runs nearly free. */
 function preparePreviews() {
   if (previewsRunning || !access().canRunTasks) return previewsRunning || Promise.resolve({ done: 0, total: 0 });
   previewsRunning = (async () => {
     const jobs = [];
-    for (const f of store.data.folders) for (const e of ((drive.listings.get(f.id) || {}).active || [])) if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(e.relPath) && e.size < 25 * 1024 * 1024) jobs.push({ f, e });
+    for (const f of store.data.folders) for (const e of ((drive.listings.get(f.id) || {}).active || [])) {
+      if (e.encrypted) continue;
+      if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(e.relPath) && e.size < 25 * 1024 * 1024) jobs.push({ f, e });
+      else if (/\.(mp4|mkv|webm|mov|avi|m4v)$/i.test(e.relPath) || e.kind === 'video') jobs.push({ f, e });
+    }
     let done = 0;
-    await fsp.mkdir(path.join(cacheDir(), 'previews'), { recursive: true });
     for (const { f, e } of jobs) {
       if (!access().canRunTasks) break; // signed out mid-run: stop quietly
-      const dest = path.join(cacheDir(), 'previews', `${e.fileId}-${path.basename(e.relPath)}`);
-      if (!fs.existsSync(dest)) { try { await fsp.writeFile(dest, await drive.readFile(f, e)); } catch { /* skip unreadable */ } }
+      try { await drive.primePreview(f, e); } catch { /* skip unreadable */ }
       done++;
     }
     return { done, total: jobs.length };
@@ -114,7 +121,48 @@ async function startupSequence() {
   engine.syncAll('start').then(async () => { pushState(); await preparePreviews(); }).catch(() => {});
 }
 
+let sessionWork = null, startupDoneFor = null;
+/** Wire the one client's events once. A reconnect triggers a quiet
+ *  catch-up (incremental, so usually one empty answer per folder),
+ *  never a remount and never a blank page. */
+function attachAdapter(a) {
+  a.onChannelChanged = (channelId, kind) => drive.noteChannelChanged(channelId, kind);
+  a.onConnection = (st) => {
+    pushState();
+    if (st.state === 'connected' && adapter === a && (store.data.account || secretData.session)) ensureSessionWork(); // not mid-login
+  };
+  return a;
+}
+function ensureSessionWork() {
+  if (sessionWork) return sessionWork;
+  sessionWork = (async () => {
+    if (!adapter) return;
+    if (!store.data.account) {
+      store.data.account = await adapter.currentUser();
+      if (!store.data.account) { store.log('account', 'Saved session is no longer valid. Sign in again.'); adapter = null; pushState(); return; }
+      store.save();
+    }
+    startTimers(); pushState();
+    const first = startupDoneFor !== adapter;
+    startupDoneFor = adapter;
+    if (first && store.settings.mountOnStartup && mount.detect().ready && !mount.mounted) {
+      await mount.mount({ allowDownload: false }).then(() => { drive.mounted = true; pushState(); }).catch((e) => store.log('error', 'Automatic mount failed', e.message));
+    }
+    await drive.refresh().catch((e) => store.log('error', 'Could not refresh the drive', e.message));
+    pushState();
+    if (first) {
+      await engine.sweepBin().catch(() => {});
+      await engine.heartbeat().catch(() => {});
+      await engine.syncAll('start').catch(() => {});
+      pushState(); await preparePreviews().catch(() => {});
+    }
+  })().catch((e) => store.log('error', 'Telegram catch-up hit a problem', e.message))
+    .finally(() => { sessionWork = null; pushState(); });
+  return sessionWork;
+}
+
 async function afterLogin() {
+  startupDoneFor = adapter; // this function is the startup work
   saveSecrets({ session: adapter.sessionString() });
   store.data.account = await adapter.currentUser();
   store.log('account', `Signed in as ${store.data.account.firstName || store.data.account.username || 'Telegram user'}`);
@@ -374,36 +422,29 @@ function gated(name, fn) {
   handle(name, async (...args) => { requireTaskAccess(accessInput()); return fn(...args); });
 }
 
-/** Try the saved session, now that a key exists to use it with.
- *  Returns true when the computer is signed in and set up. */
+/** The saved session gets one client for the life of the app.
+ *  This used to await connect() under a timeout and set adapter=null
+ *  on any failure, so a slow start killed keepalive, timers, and
+ *  every task until restart. Now the cached account and folders open
+ *  the app immediately, the client connects (and reconnects) in the
+ *  background forever, and its connected event runs the catch-up. */
 async function reconnectSavedSession() {
   if (!secretData.session || !access().hasKey) return false;
-  try {
-    const k = userKey(); adapter = new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash, session: secretData.session });
-    drive._setLoading({ phase: 'connecting', done: 0, total: 0 });
-    await adapter.connect();
-    store.data.account = await adapter.currentUser();
-    if (!store.data.account) { adapter = null; store.log('account', 'Saved session is no longer valid. Sign in again.'); return false; }
-    store.save(); pushState();
+  if (!adapter) { const k = userKey(); adapter = attachAdapter(new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash, session: secretData.session })); }
+  adapter.startConnecting();
+  if (store.data.account) {
     startTimers();
-    // The window and the drive already have the cached folders and
-    // counts, so mount from those and let Telegram correct them in
-    // the background. Connecting must never hold the app hostage:
-    // every step here has a timeout in the adapter, and a failure is
-    // a log line, not a frozen window.
-    (async () => {
-      if (store.settings.mountOnStartup && mount.detect().ready) {
-        await mount.mount({ allowDownload: false }).then(() => { drive.mounted = true; pushState(); }).catch((e) => store.log('error', 'Automatic mount failed', e.message));
-      }
-      await drive.refresh().catch((e) => store.log('error', 'Could not refresh the drive', e.message));
-      pushState();
-      await engine.sweepBin().catch(() => {});
-      await engine.heartbeat().catch(() => {});
-      await engine.syncAll('start').catch(() => {});
-      pushState(); await preparePreviews().catch(() => {});
-    })().catch((e) => store.log('error', 'Startup work hit a problem', e.message));
-    return true;
-  } catch (e) { adapter = null; drive._setLoading(null); store.log('error', 'Could not reconnect to Telegram', e.message); pushState(); return false; }
+    if (store.settings.mountOnStartup && mount.detect().ready && !mount.mounted) {
+      mount.mount({ allowDownload: false }).then(() => { drive.mounted = true; pushState(); }).catch((e) => store.log('error', 'Automatic mount failed', e.message));
+    }
+    pushState();
+  }
+  // Give a healthy network a moment to finish inline, but a slow one
+  // doesn't hold startup hostage and never loses the client.
+  if (await adapter.waitForConnection(8000)) await ensureSessionWork();
+  else store.log('app', 'Telegram is still connecting; TGDrive opened from cache and will catch up by itself.');
+  pushState();
+  return true;
 }
 
 function registerIpc() {
@@ -426,12 +467,12 @@ function registerIpc() {
     saveSecrets({ userApiId: null, userApiHash: null });
   });
   handle('auth:phone', async (phone) => {
-    const k = requireKey(); adapter = new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash });
+    const k = requireKey(); adapter = attachAdapter(new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash }));
     await adapter.loginWithPhone(String(phone).trim(), askUser);
     return afterLogin();
   });
   handle('auth:qr', async () => {
-    const k = requireKey(); adapter = new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash });
+    const k = requireKey(); adapter = attachAdapter(new TelegramAdapter({ apiId: k.apiId, apiHash: k.apiHash }));
     let QRCode = null; try { QRCode = require('qrcode'); } catch { /* renderer shows the link instead */ }
     await adapter.loginWithQr(async (url, expiresAt) => {
       emit('auth:qr', { url, expiresAt, dataUrl: QRCode ? await QRCode.toDataURL(url, { width: 520, margin: 1, color: { dark: '#111111', light: '#ffffff' } }) : null });
@@ -441,12 +482,12 @@ function registerIpc() {
   handle('auth:signOut', async () => {
     await mount.unmount().catch(() => {});
     if (adapter) await adapter.logout().catch(() => {});
-    adapter = null; store.data.account = null; saveSecrets({ session: '', userApiId: null, userApiHash: null });
+    adapter = null; startupDoneFor = null; store.data.account = null; saveSecrets({ session: '', userApiId: null, userApiHash: null });
     store.log('account', 'Signed out. Files stay on Telegram.'); store.save(); applyAutoStart();
   });
 
-  gated('drive:refresh', () => drive.refresh());
-  gated('drive:mount', async () => { await drive.refresh().catch(() => {}); const r = await mount.mount(); drive.mounted = true; return r; });
+  gated('drive:refresh', () => drive.refresh({ forceScan: true }));
+  gated('drive:mount', async () => { const r = await mount.mount(); drive.mounted = true; drive.refresh().then(pushState).catch(() => {}); return r; }); // cached folders mount now; Telegram corrects them behind it
   handle('drive:unmount', async () => { const r = await mount.unmount(); drive.mounted = false; return r; });
   gated('drive:openExplorer', async () => {
     const letter = mount.letter || store.settings.driveMount.letter;
@@ -463,11 +504,23 @@ function registerIpc() {
   gated('drive:removeFolder', (id) => drive.removeFromDrive(id));
   gated('drive:restoreFolder', (channelId) => drive.restoreRemoved(channelId));
   gated('drive:removeFolderForever', (channelId) => drive.removeForever(channelId));
-  gated('index:save', () => drive.saveIndex());
+  gated('drive:forgetFolderForever', (channelId) => drive.forgetForever(channelId));
+  gated('index:save', () => drive.saveIndex({ force: true, pinNow: true }));
   gated('index:check', () => drive.checkForChanges());
 
   // Refresh first, so new phone folders exist; sync reuses its channel reads.
-  gated('sync:now', async () => { await drive.refresh().catch(() => {}); const r = await engine.syncAll('manual'); await drive.saveIndex().catch(() => {}); preparePreviews(); return r.map((x) => x.status); });
+  gated('sync:now', async () => {
+    // Refresh first so new phone folders exist — but a refresh that
+    // failed is part of the answer, not something to swallow before
+    // declaring "Sync finished."
+    let refreshError = null;
+    await drive.refresh({ forceScan: true }).catch((e) => { refreshError = e.message; }); // manual: fresh dialog scan, engine full-reconciles folders
+    const report = await engine.syncAll('manual');
+    if (refreshError) { report.errors.unshift(`Loading folders: ${refreshError}`); report.ok = false; }
+    await drive.saveIndex().catch((e) => { report.errors.push(`Index: ${e.message}`); report.ok = false; store.log('error', 'Could not save the index after sync', e.message); });
+    preparePreviews();
+    return report;
+  });
   gated('sync:folder', (id) => engine.syncFolder(id, 'manual'));
   gated('sync:addLocalFolder', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Choose a folder to sync' });
@@ -489,8 +542,8 @@ function registerIpc() {
     const { canceled, filePaths } = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'], title: 'Choose the cache folder' });
     if (!canceled && filePaths[0]) store.updateSettings({ cachePath: filePaths[0] });
   });
-  handle('cache:usage', async () => ({ ...(await dirUsage(cacheDir())), previews: (await dirUsage(path.join(cacheDir(), 'previews'))).files, path: cacheDir() }));
-  handle('cache:clear', async () => { await fsp.rm(cacheDir(), { recursive: true, force: true }); await fsp.mkdir(cacheDir(), { recursive: true }); store.log('cache', 'Cleared the read cache'); });
+  handle('cache:usage', async () => ({ ...(await dirUsage(cacheDir())), previews: (await drive.readCache.usage()).blocks, path: cacheDir() }));
+  handle('cache:clear', async () => { await fsp.rm(cacheDir(), { recursive: true, force: true }); await fsp.mkdir(cacheDir(), { recursive: true }); drive.readCache.reset(); store.log('cache', 'Cleared the read cache'); });
   gated('cache:preload', () => preparePreviews());
   handle('encryption:set', async ({ enabled, password }) => {
     if (enabled) {
@@ -548,6 +601,10 @@ app.whenReady().then(async () => {
   engine.on('state', pushState);
   registerIpc(); createWindow(); createTray(); applyAutoStart(); startUpdateChecks();
   nativeTheme.on('updated', pushState);
+  if (powerMonitor) {
+    powerMonitor.on('resume', () => { if (adapter) adapter.wake().catch(() => {}); });
+    powerMonitor.on('unlock-screen', () => { if (adapter) adapter.wake().catch(() => {}); });
+  }
   store.log('app', `TGDrive v${app.getVersion()} started`);
   // A crash or a forced close can leave rclone holding a drive
   // whose TGDrive is gone — Explorer shows that as a red X, and no

@@ -126,7 +126,7 @@ The pair lives on your computer beside your session, encrypted where Windows all
 
 ## Status — what's proven, and what isn't
 
-TGDrive has had a real run on Windows: key entry, QR sign-in through the cloud-password step, rclone downloading itself and mounting a drive, folders being created and removed correctly, and the Setup and Portable executables building cleanly. The logic underneath — bin rules, sync diffs, file parts, encryption, WebDAV, letter fallback, the access gate, update checks and download verification — carries 68 passing tests.
+TGDrive has had a real run on Windows: key entry, QR sign-in through the cloud-password step, rclone downloading itself and mounting a drive, folders being created and removed correctly, and the Setup and Portable executables building cleanly. The logic underneath — bin rules, sync diffs, file parts, encryption, WebDAV, letter fallback, the access gate, update checks and download verification — carries 95 passing tests.
 
 Large uploads, encryption on real files, and two computers sharing one drive still need their turn on real hardware, and [TESTING.md](TESTING.md) says exactly which is which. That's why the version starts with a zero.
 

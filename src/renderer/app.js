@@ -40,6 +40,19 @@ async function act(key, fn, doneMsg) {
   finally { busy.delete(key); render(); }
 }
 const spinning = (key, label) => busy.has(key) ? `<span class="spin"></span> ${label}` : label;
+/* A sync only gets to sound finished when it was. Problems name the
+ * first one and point at the Log, where every folder's plan and error
+ * is written out. */
+function syncToast(r) {
+  if (!r) return;
+  const errors = r.errors || [];
+  if (errors.length) { toast(`Sync problem: ${errors[0]}${errors.length > 1 ? ` (+${errors.length - 1} more — see Log)` : ' — see Log'}`); return; }
+  const moved = [];
+  if (r.uploaded) moved.push(`${r.uploaded} uploaded`);
+  if (r.downloaded) moved.push(`${r.downloaded} downloaded`);
+  if (r.recycled) moved.push(`${r.recycled} to Recycle Bin`);
+  toast(moved.length ? `Sync finished: ${moved.join(', ')}.` : 'Sync finished. Everything was already up to date.');
+}
 
 function applyTheme() {
   const a = S?.settings?.appearance || 'dark';
@@ -93,13 +106,15 @@ function drivePage() {
     : `<button class="btn primary" id="mount" ${!d.windows || busyMount ? 'disabled' : ''}>${m.phase === 'downloading' ? '<span class="spin light"></span> Downloading rclone…' : m.phase === 'mounting' || busy.has('mount') ? '<span class="spin light"></span> Mounting…' : !d.rclone && d.winfsp ? 'Download rclone & mount' : 'Mount drive'}</button>`
       + (d.windows && !d.winfsp ? '<button class="btn blue" id="getWinFsp">Get WinFsp</button>' : '');
 
-  return `<section class="card drive-main"><div class="drive-card">
+  return `${S.loadError ? `<section class="card" style="border-color:var(--danger)"><div class="row between wrap"><div class="grow"><b>Telegram didn't load properly</b><div class="small muted">${esc(S.loadError)} Your folders below are the last ones TGDrive knew about — nothing was deleted.</div></div><button class="btn primary" id="retryLoad">${spinning('refresh', 'Retry')}</button></div></section>` : ''}
+  <section class="card drive-main"><div class="drive-card">
     <img src="../../assets/logo.png" alt="TGDrive">
     <div class="grow drive-body">
       <div class="row wrap"><h1>TGDrive (${esc(m.letter)})</h1>
         ${m.mounted ? `<span class="pill ok">● Mounted · ${esc(m.letter)}</span>` : '<span class="pill grey">Not mounted</span>'}
         ${S.loading ? `<span class="pill"><span class="spin"></span> ${S.loading.phase === 'connecting' ? 'Connecting to Telegram…' : `Loading folders${S.loading.total ? ` ${S.loading.done}/${S.loading.total}` : ''}…`}</span>` : ''}
-        ${S.syncing.length ? '<span class="pill"><span class="spin"></span> Syncing</span>' : ''}</div>
+        ${S.syncing.length ? '<span class="pill"><span class="spin"></span> Syncing</span>' : ''}
+        ${S.connection && S.connection.state !== 'connected' ? `<span class="pill"><span class="spin"></span> ${S.connection.state === 'reconnecting' ? 'Reconnecting to Telegram…' : 'Connecting to Telegram…'}</span>` : ''}</div>
       <div class="drive-status">${status}</div>
       <div class="row drive-usage"><b>${fmtBytes(st.bytes)}</b><span class="muted">on Telegram</span><span class="grow"></span><span class="pill">Unlimited</span></div>
       <div class="bar"><i style="width:${Math.min(100, 4 + st.bytes / (50 * 1024 ** 3) * 96)}%"></i></div>
@@ -165,9 +180,9 @@ function transfersCard() {
     ${S.transfers.slice(0, 12).map((t) => `
       <div class="list-row"><div class="folder-ic">${t.kind === 'upload' ? '↑' : '↓'}</div>
         <div class="grow"><b>${esc(t.relPath)}</b>
-          <div class="small muted">${esc(t.folderName)} · ${fmtBytes(t.size)} · ${t.status === 'error' ? esc(t.error) : t.status === 'active' && t.phase ? esc(t.phase) : t.status}</div>
+          <div class="small muted">${esc(t.folderName)} · ${fmtBytes(t.size)}${t.attempts > 1 ? ` · attempt ${t.attempts}` : ''} · ${t.status === 'error' || t.status === 'interrupted' ? esc(t.error || t.status) : t.status === 'active' && t.phase ? esc(t.phase) : t.status}</div>
           ${t.status === 'active' ? `<div class="bar" style="margin-top:6px"><i style="width:${Math.round((t.progress || 0) * 100)}%"></i></div>` : ''}
-        </div><span class="pill ${t.status === 'done' ? 'ok' : t.status === 'error' ? 'bad' : ''}">${t.status === 'active' ? Math.round((t.progress || 0) * 100) + '%' : t.status}</span></div>`).join('')}
+        </div><span class="pill ${t.status === 'done' ? 'ok' : t.status === 'error' ? 'bad' : t.status === 'interrupted' ? 'grey' : ''}">${t.status === 'active' ? Math.round((t.progress || 0) * 100) + '%' : t.status === 'error' ? 'failed' : t.status}</span></div>`).join('')}
   </section>`;
 }
 
@@ -379,7 +394,7 @@ function settingsPage() {
 
   <section class="card"><h2>Read cache</h2>
     ${sizeSlider({ id: 'readCacheGB', title: 'Cache size', stops: TGChoices.CACHE_STOPS_GB, value: s.readCacheGB, label: TGChoices.cacheLabel,
-      usage: cacheInfo ? { bytes: cacheInfo.bytes, text: `Using ${fmtBytes(cacheInfo.bytes)} · ${cacheInfo.files} files · ${cacheInfo.previews} previews` } : null,
+      usage: cacheInfo ? { bytes: cacheInfo.bytes, text: `Using ${fmtBytes(cacheInfo.bytes)} · ${cacheInfo.files} files · ${cacheInfo.previews} cached blocks` } : null,
       sub: cacheInfo ? '' : 'Press Refresh usage to measure it.' })}
     ${cacheWarning()}
     <div class="setting"><div class="grow"><b>Cache folder</b><div class="muted small" style="word-break:break-all">${esc(S.cachePath)}</div></div>
@@ -762,7 +777,8 @@ function bind() {
   click('unmount', () => act('mount', () => api.unmount(), 'Drive unmounted.'));
   click('openExplorer', () => act('explorer', () => api.openExplorer()));
   on('letter', 'change', (e) => act('mount', () => api.setLetter(e.target.value)));
-  click('syncNow', () => act('sync', () => api.syncNow(), 'Sync finished.'));
+  click('syncNow', async () => syncToast(await act('sync', () => api.syncNow())));
+  click('retryLoad', () => act('refresh', () => api.refresh(), 'Folders loaded.'));
   click('checkChanges', async () => {
     const r = await act('changes', () => api.checkChanges());
     if (r) toast(r.changed ? `Another computer made changes (index ${r.revision}). You're up to date now.` : 'Nothing new from your other computers.');
@@ -787,7 +803,7 @@ function bind() {
   });
   click('addLocal', () => act('folder', () => api.addLocalFolder()));
   click('loadMachines', async () => { machines = await act('machines', () => api.machines()); render(); });
-  document.querySelectorAll('[data-syncfolder]').forEach((b) => b.onclick = () => act('sync', () => api.syncFolder(b.dataset.syncfolder), 'Folder synced.'));
+  document.querySelectorAll('[data-syncfolder]').forEach((b) => b.onclick = async () => syncToast(await act('sync', () => api.syncFolder(b.dataset.syncfolder))));
   document.querySelectorAll('[data-pause]').forEach((b) => b.onclick = () => {
     const f = S.folders.find((x) => x.id === b.dataset.pause);
     api.pauseFolder({ id: f.id, paused: !f.paused });
@@ -811,8 +827,14 @@ function bind() {
   document.querySelectorAll('[data-restore-folder]').forEach((b) => b.onclick = () => act('folder', () => api.restoreFolder(b.dataset.restoreFolder), 'Folder is back on the drive.'));
   document.querySelectorAll('[data-remove-forever]').forEach((b) => b.onclick = async () => {
     const r = S.removedFolders.find((x) => String(x.channelId) === b.dataset.removeForever);
-    if (await confirmModal(`Remove "${r.name}" forever?`, 'This deletes the Telegram channel and every file in it, for good. There is no undo and no Recycle Bin for this one.', 'Remove forever')) {
-      await act('folder', () => api.removeFolderForever(r.channelId), 'Removed forever.');
+    if (!(await confirmModal(`Remove "${r.name}" forever?`, 'This deletes the Telegram channel and every file in it, for good. There is no undo and no Recycle Bin for this one.', 'Remove forever'))) return;
+    const result = await act('folder', () => api.removeFolderForever(r.channelId));
+    if (!result) return;
+    if (result.deleted) { toast(result.alreadyGone ? 'It was already gone from Telegram. Removed from the list too.' : 'Removed forever. The Telegram channel is deleted.'); return; }
+    if (result.refused && await confirmModal('Telegram will not delete this channel',
+      `${result.error} TGDrive can still forget "${r.name}" for good, so it never appears here or on your other computers again. The channel itself stays in Telegram until you delete it there.`,
+      'Forget it for good')) {
+      await act('folder', () => api.forgetFolderForever(r.channelId), 'Forgotten. TGDrive will not show it again.');
     }
   });
 
@@ -845,7 +867,13 @@ function bind() {
   click('encryptionOff', async () => {
     if (await confirmModal('Turn encryption off?', 'New uploads will be ordinary files again. Anything already encrypted stays encrypted and still needs your password.', 'Turn it off')) await act('enc', () => api.setEncryption({ enabled: false }));
   });
-  click('saveIndex', () => act('index', () => api.saveIndex(), 'Index saved to Telegram and pinned.'));
+  click('saveIndex', async () => {
+    const r = await act('index', () => api.saveIndex());
+    if (!r) return;
+    if (r.pinned) toast(`Index revision ${r.revision} saved to Telegram and pinned.`);
+    else if (r.pinWaitSeconds) toast(`Index revision ${r.revision} saved. Telegram asked us to wait ${r.pinWaitSeconds}s before pinning — TGDrive will pin it then.`);
+    else toast(`Index revision ${r.revision} saved, but pinning failed${r.pinError ? `: ${r.pinError}` : ''}. TGDrive will retry.`);
+  });
   click('openData', () => api.openDataFolder());
   click('howToUseVideo', () => { if (S.help?.howToUseVideoUrl) api.openExternal(S.help.howToUseVideoUrl); });
   click('signOut', async () => {

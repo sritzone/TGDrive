@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('tgdrive', {
   refresh: call('drive:refresh'), mount: call('drive:mount'), unmount: call('drive:unmount'),
   openExplorer: call('drive:openExplorer'), setLetter: call('drive:setLetter'),
   createFolder: call('drive:createFolder'), renameFolder: call('drive:renameFolder'),
-  removeFolder: call('drive:removeFolder'), restoreFolder: call('drive:restoreFolder'), removeFolderForever: call('drive:removeFolderForever'),
+  removeFolder: call('drive:removeFolder'), restoreFolder: call('drive:restoreFolder'), removeFolderForever: call('drive:removeFolderForever'), forgetFolderForever: call('drive:forgetFolderForever'),
   saveIndex: call('index:save'), checkChanges: call('index:check'),
   syncNow: call('sync:now'), syncFolder: call('sync:folder'), addLocalFolder: call('sync:addLocalFolder'),
   pauseFolder: call('sync:pause'), setDirection: call('sync:direction'),

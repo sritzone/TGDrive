@@ -9,8 +9,10 @@
  *  Not implemented: LOCK/UNLOCK and PROPPATCH. rclone doesn't need them
  *  for a mount, but apps that demand WebDAV locking should use TGDrive's
  *  disk-cache upload mode, where rclone's VFS provides the local handle.
- *  GET currently buffers a whole file from Telegram before answering;
- *  large-file streaming is listed honestly in TESTING.md. */
+ *  GET streams. A Range request fetches only the blocks it touches
+ *  (driveService.readRange, disk-cached), which is what makes a
+ *  folder of videos open in seconds instead of downloading every
+ *  video whole to draw its thumbnail. */
 const http = require('node:http');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -33,6 +35,28 @@ const QUOTA_HEADROOM = 1024 ** 4; // 1 TiB
 function quotaFor(usedBytes) {
   const used = Math.max(0, Number(usedBytes) || 0);
   return { used, available: QUOTA_HEADROOM, total: used + QUOTA_HEADROOM };
+}
+
+/** One HTTP byte range, or null for "send the whole file".
+ *  rclone sends single ranges (start-end, start-, and the suffix
+ *  form for tails), so multi-range requests get the honest simple
+ *  answer — the whole file — rather than a multipart body nothing
+ *  here asked for. A range that starts past the end is unsatisfiable,
+ *  which is a 416, not a quiet empty 206. */
+function parseRange(header, size) {
+  if (!header || size <= 0) return header && /^bytes=/i.test(header) ? { unsatisfiable: true } : null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(header).trim());
+  if (!m || (!m[1] && !m[2])) return null; // malformed or multi-range: ignore the header
+  if (!m[1]) { // bytes=-N, the last N bytes
+    const n = Number(m[2]);
+    if (!n) return { unsatisfiable: true };
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  if (start >= size) return { unsatisfiable: true };
+  const end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  if (end < start) return { unsatisfiable: true };
+  return { start, end };
 }
 
 const esc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
@@ -64,8 +88,14 @@ class WebDavServer {
   async start() {
     if (this.server) return this.url;
     this.server = http.createServer((req, res) => this._handle(req, res).catch((e) => {
-      this.store.log('error', `Drive request failed (${req.method} ${req.url})`, e.message);
-      if (!res.headersSent) { res.writeHead(/rate-limit|429/.test(e.message) ? 429 : /403|refused/.test(e.message) ? 403 : 500, { 'Content-Type': 'text/plain' }); }
+      if (!/reconnecting|still connecting/i.test(e.message)) this.store.log('error', `Drive request failed (${req.method} ${req.url})`, e.message);
+      if (!res.headersSent) {
+        const offline = /reconnecting|No connection|didn't answer|still connecting/i.test(e.message);
+        // 503 + Retry-After is "wait", where 500 was "broken". The
+        // mount stays up either way; rclone just stops shouting.
+        res.writeHead(offline ? 503 : /rate-limit|429/.test(e.message) ? 429 : /403|refused/.test(e.message) ? 403 : 500,
+          { 'Content-Type': 'text/plain', ...(offline ? { 'Retry-After': '5' } : {}) });
+      }
       res.end(e.message);
     }));
     // Node's default request timeout is five minutes. A big copy can
@@ -77,7 +107,10 @@ class WebDavServer {
     this.port = this.server.address().port;
     return this.url;
   }
-  async stop() { if (this.server) await new Promise((r) => this.server.close(r)); this.server = null; this.port = null; }
+  /** The drive is going away, so copies riding on it stop claiming
+   *  to be at 84%. One that still lands can settle its row after. */
+  interruptTransfers(reason) { if (this.drive.interruptDriveTransfers) this.drive.interruptDriveTransfers(reason || 'The drive was unmounted before this copy finished.'); }
+  async stop() { this.interruptTransfers(); if (this.server) await new Promise((r) => this.server.close(r)); this.server = null; this.port = null; }
 
   _auth(req) {
     const h = req.headers.authorization || '';
@@ -140,15 +173,41 @@ class WebDavServer {
       if (!entry) { res.writeHead(404); return res.end(); }
       const type = mimeForName(entry.relPath, entry.mimeType);
       if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': entry.size, 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Last-Modified': new Date(entry.mtimeMs).toUTCString() }); return res.end(); }
-      const buf = await this.drive.readFile(folder, entry);
-      const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
-      if (range && buf.length) {
-        const start = range[1] ? Number(range[1]) : 0;
-        const end = range[2] ? Math.min(Number(range[2]), buf.length - 1) : buf.length - 1;
-        res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': Math.max(0, end - start + 1), 'Accept-Ranges': 'bytes' });
-        return res.end(buf.subarray(start, end + 1));
-      }
-      res.writeHead(200, { 'Content-Length': buf.length, 'Content-Type': type, 'Accept-Ranges': 'bytes' }); return res.end(buf);
+      const range = parseRange(req.headers.range, entry.size);
+      if (range && range.unsatisfiable) { res.writeHead(416, { 'Content-Range': `bytes */${entry.size}`, 'Accept-Ranges': 'bytes' }); return res.end(); }
+      const start = range ? range.start : 0;
+      const end = range ? range.end : entry.size - 1;
+      // Stream block by block. The first chunk is fetched BEFORE the
+      // headers go out, so a Telegram failure is still a clean 500
+      // rclone can retry, not a truncated 206 it has to guess about.
+      const source = typeof this.drive.readRange === 'function'
+        ? this.drive.readRange(folder, entry, start, end)
+        : (async function* (drive) { const buf = await drive.readFile(folder, entry); if (entry.size) yield buf.subarray(start, end + 1); })(this.drive);
+      const iterator = source[Symbol.asyncIterator]();
+      let step = await iterator.next();
+      res.writeHead(range ? 206 : 200, {
+        'Content-Type': type, 'Accept-Ranges': 'bytes',
+        'Content-Length': entry.size ? end - start + 1 : 0,
+        'Last-Modified': new Date(entry.mtimeMs).toUTCString(),
+        ...(range ? { 'Content-Range': `bytes ${start}-${end}/${entry.size}` } : {}),
+      });
+      let gone = false;
+      res.on('close', () => { gone = true; });
+      try {
+        while (!step.done && !gone) {
+          if (!res.write(step.value)) await new Promise((r) => { res.once('drain', r); res.once('close', r); });
+          if (gone) break; // Explorer changed its mind; the cached blocks keep what arrived
+          step = await iterator.next();
+        }
+      } catch (e) {
+        // Headers are out, so the only honest signal left is cutting
+        // the connection. rclone sees a short read and retries, and
+        // the Log says why.
+        this.store.log('error', `Reading ${entry.relPath} stopped partway`, e.message);
+        res.destroy();
+        return;
+      } finally { if (iterator.return) iterator.return().catch(() => {}); }
+      return res.end();
     }
 
     if (req.method === 'PUT') {
@@ -251,4 +310,4 @@ class WebDavServer {
     ]);
   }
 }
-module.exports = { WebDavServer, propfindXml, quotaFor, QUOTA_HEADROOM };
+module.exports = { WebDavServer, propfindXml, quotaFor, QUOTA_HEADROOM, parseRange };

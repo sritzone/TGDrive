@@ -44,15 +44,60 @@ class SyncEngine extends EventEmitter {
     if (!a) throw new Error('Sign in to Telegram first.');
     return a;
   }
+  /** The drive owns channel state, so sync reads through it: timer
+   *  syncs ask only for newer messages, a manual Sync now is the
+   *  full reconcile that catches deletions and edits. */
+  async _listing(folder, opts = {}) {
+    if (this.loadFolderRemote) return this.loadFolderRemote(folder, opts);
+    return this._adopt(folder, mergeChannel(await this.adapter().readChannel(folder.channelId), folder.channelId));
+  }
+  /** One row per file, however many times rclone or sync tries it.
+   *  Safi's log showed the same installer three times — two of them
+   *  green "done" for copies that had all failed — because every
+   *  retry unshifted a fresh row. A retry now replaces the old row
+   *  (a brand-new object, so a late callback from the attempt being
+   *  replaced can't finish the new one) and carries the count. */
   _transfer(t) {
-    t.id = crypto.randomUUID(); t.startedAt = Date.now(); t.progress = 0; t.status = 'active';
+    const i = this.transfers.findIndex((x) => x.kind === t.kind && x.folderId === t.folderId && x.relPath === t.relPath);
+    const old = i >= 0 ? this.transfers.splice(i, 1)[0] : null;
+    t.id = crypto.randomUUID(); t.startedAt = Date.now(); t.progress = 0; t.status = 'active'; t.error = null;
+    // Copying a file again after it succeeded is a new copy, not a
+    // third attempt at an old failure.
+    t.attempts = old && old.status !== 'done' ? (old.attempts || 1) + 1 : 1;
     this.transfers.unshift(t); this.transfers = this.transfers.slice(0, 100);
     this.emit('transfers', this.transfers);
     return t;
   }
   _finish(t, status, error) {
+    if (!t || !this.transfers.includes(t)) return; // replaced by a retry
+    if (t.status !== 'active' && t.status !== 'interrupted') return; // settled rows stay settled
     t.status = status; t.progress = status === 'done' ? 1 : t.progress; t.finishedAt = Date.now(); t.error = error || null;
     this.emit('transfers', this.transfers);
+  }
+  /** Nothing sits at 84% forever. When the drive goes away, copies
+   *  that were riding on it say so; sync transfers, which don't need
+   *  the mount, aren't touched. A copy that still lands afterwards
+   *  can settle its own row honestly. */
+  interruptTransfers(reason, source) {
+    let changed = false;
+    for (const t of this.transfers) {
+      if (t.status === 'active' && (!source || t.source === source)) {
+        t.status = 'interrupted'; t.error = reason; t.finishedAt = Date.now(); changed = true;
+      }
+    }
+    if (changed) this.emit('transfers', this.transfers);
+    return changed;
+  }
+  /** "Done" means the channel listing shows this exact version, not
+   *  that Telegram accepted some bytes. An older version sitting at
+   *  the same path doesn't count either. */
+  _verifyUpload(pending, listing) {
+    const { t, relPath, fileId, version } = pending;
+    const saved = (listing.active || []).find((e) => e.relPath === relPath && String(e.fileId) === String(fileId) && Number(e.version) === Number(version));
+    if (saved) { this._finish(t, 'done'); return saved; }
+    const msg = `Telegram took ${relPath} but it didn't appear in the channel afterwards. Sync, then copy it again if it's missing.`;
+    this._finish(t, 'error', msg);
+    return null;
   }
 
   async addFolder(localPath, { name, direction = 'two-way' } = {}) {
@@ -89,8 +134,28 @@ class SyncEngine extends EventEmitter {
     this.store.save();
   }
 
-  syncAll(reason = 'manual') {
-    return Promise.allSettled(this.store.data.folders.filter((f) => !f.paused).map((f) => this.syncFolder(f.id, reason)));
+  /** Every folder, and an honest report. This used to hand back raw
+   *  Promise.allSettled results that the caller reduced to statuses
+   *  and the UI reduced to "Sync finished." — so a sync where every
+   *  channel read threw still looked like a success, which is exactly
+   *  how a broken Telegram read hid for a whole round. */
+  async syncAll(reason = 'manual') {
+    const folders = this.store.data.folders.filter((f) => !f.paused);
+    const settled = await Promise.allSettled(folders.map((f) => this.syncFolder(f.id, reason)));
+    const report = { uploaded: 0, downloaded: 0, recycled: 0, conflicts: 0, refreshed: 0, folders: folders.length, errors: [] };
+    settled.forEach((r, i) => {
+      const name = folders[i].name;
+      if (r.status === 'rejected') { report.errors.push(`${name}: ${r.reason?.message || r.reason}`); return; }
+      const v = r.value || {};
+      for (const k of ['uploaded','downloaded','recycled','conflicts','refreshed']) report[k] += v[k] || 0;
+      for (const e of v.errors || []) report.errors.push(`${name}: ${e}`);
+    });
+    report.ok = !report.errors.length;
+    this.store.log(report.ok ? 'sync' : 'error',
+      report.ok ? `Sync finished: ${report.uploaded} up, ${report.downloaded} down across ${report.folders} folder(s)`
+                : `Sync did not finish cleanly: ${report.errors.length} problem(s), ${report.uploaded} up, ${report.downloaded} down`,
+      report.errors.join('\n') || null);
+    return report;
   }
 
   syncFolder(id, reason = 'manual') {
@@ -111,40 +176,49 @@ class SyncEngine extends EventEmitter {
       // and the counts are current. The merge is the shared one — this
       // branch used to count only TGDrive-captioned files, which is how
       // a folder of 69 phone videos synced itself down to 0 files, 0 B.
-      const fresh = reason === 'start' && this.getListing && this.getListing(folder.id);
-      const listing = fresh && !fresh.cached && Date.now() - fresh.loadedAt < 120000
-        ? fresh // refresh just read it; asking Telegram again helps nobody
-        : this._adopt(folder, mergeChannel(await adapter.readChannel(folder.channelId), folder.channelId));
-      folder.lastSyncAt = Date.now(); folder.lastError = null; this.store.data.lastSyncAt = Date.now(); this.store.save();
-      return { refreshed: listing.active.length, uploaded:0, downloaded:0, recycled:0, conflicts:0, errors:[] };
+      try {
+        const fresh = reason === 'start' && this.getListing && this.getListing(folder.id);
+        const listing = fresh && !fresh.cached && Date.now() - fresh.loadedAt < 120000
+          ? fresh // refresh just read it; asking Telegram again helps nobody
+          : await this._listing(folder, { full: reason === 'manual' });
+        folder.lastSyncAt = Date.now(); folder.lastError = null; this.store.data.lastSyncAt = Date.now(); this.store.save();
+        return { refreshed: listing.active.length, uploaded:0, downloaded:0, recycled:0, conflicts:0, errors:[] };
+      } catch (e) {
+        // No try here meant no lastError, no log line, and allSettled
+        // quietly eating the only evidence. Never again.
+        folder.lastError = e.message;
+        this.store.log('error', `Sync failed for "${folder.name}"`, e.message); this.store.save();
+        throw e;
+      }
     }
     const previous = this.store.data.manifests[id] || [];
     const summary = { uploaded: 0, downloaded: 0, recycled: 0, conflicts: 0, errors: [] };
+    const pendingUploads = []; // rows stay active until the listing proves them
     try {
-      const [{ files: local, errors }, messages] = await Promise.all([
+      const [{ files: local, errors }, before] = await Promise.all([
         scanFolder(folder.localPath, { previous }),
-        adapter.readChannel(folder.channelId),
+        this._listing(folder, { full: reason === 'manual' }),
       ]);
       summary.errors.push(...errors.map((e) => `${e.path}: ${e.error}`));
       // Phone files are remote files too: a synced folder downloads
       // them, and the counts include them, exactly as the drive does.
-      const before = mergeChannel(messages, folder.channelId);
       const { active: remote, binned } = before; this._reveal(remote); this._reveal(binned);
       this._mergeRemoteBin(folder, binned);
       const plan = diffSync({ local, remote, previous, direction: folder.direction, conflictPolicy: settings.conflictPolicy });
+      this.store.log('sync', `Syncing "${folder.name}": ${local.length} file(s) here, ${remote.length} on Telegram — ${plan.upload.length} to upload, ${plan.download.length} to download, ${plan.recycle.length} to the Recycle Bin, ${plan.conflicts.length} conflict(s), ${plan.unchanged} unchanged`);
 
       for (const c of plan.conflicts) {
         summary.conflicts++;
         try {
           if (c.action === 'keep-both') {
             await this._download(folder, c.remote, c.conflictPath);
-            await this._upload(folder, c.local, c.remote);
+            pendingUploads.push({ ...(await this._upload(folder, c.local, c.remote)), counted: false });
             this.store.log('conflict', `Both sides changed ${c.relPath}; kept both copies`, c.conflictPath);
-          } else if (c.action === 'upload') await this._upload(folder, c.local, c.remote);
+          } else if (c.action === 'upload') pendingUploads.push({ ...(await this._upload(folder, c.local, c.remote)), counted: false });
           else await this._download(folder, c.remote);
         } catch (e) { summary.errors.push(`${c.relPath}: ${e.message}`); }
       }
-      for (const u of plan.upload) { try { await this._upload(folder, u.local, u.remote); summary.uploaded++; } catch (e) { summary.errors.push(`${u.relPath}: ${e.message}`); } }
+      for (const u of plan.upload) { try { pendingUploads.push({ ...(await this._upload(folder, u.local, u.remote)), counted: true }); } catch (e) { summary.errors.push(`${u.relPath}: ${e.message}`); } }
       for (const d of plan.download) { try { await this._download(folder, d.remote); summary.downloaded++; } catch (e) { summary.errors.push(`${d.relPath}: ${e.message}`); } }
       for (const r of plan.recycle) {
         try { await this.recycleRemote(folder, r.remote); summary.recycled++; }
@@ -157,9 +231,16 @@ class SyncEngine extends EventEmitter {
       // Nothing moved? Then the channel we already read is still the
       // truth, and reading it again is just a slower sync.
       const moved = plan.upload.length + plan.download.length + plan.recycle.length + plan.conflicts.length;
-      const after = moved ? mergeChannel(await adapter.readChannel(folder.channelId), folder.channelId) : before;
+      const after = moved ? await this._listing(folder) : before; // uploads and tombstones are new messages
       this._reveal(after.active); this._reveal(after.binned);
-      this._adopt(folder, after);
+      // Only now do upload rows earn "done", and only verified files
+      // count as uploaded. A version the channel doesn't show is an
+      // error in the report too, not a quiet green row.
+      for (const pending of pendingUploads) {
+        if (this._verifyUpload(pending, after)) { if (pending.counted) summary.uploaded++; }
+        else summary.errors.push(`${pending.relPath}: ${pending.t.error}`);
+      }
+      pendingUploads.length = 0;
       const remoteByPath = new Map(after.active.map((e) => [e.relPath, e]));
       const { files: nowLocal } = await scanFolder(folder.localPath, { previous: [...previous, ...after.active] });
       const manifest = nowLocal.filter((l) => remoteByPath.has(l.relPath)).map((l) => {
@@ -175,6 +256,9 @@ class SyncEngine extends EventEmitter {
       this.store.save();
       return summary;
     } catch (e) {
+      // The channel read that would have proved these uploads is the
+      // thing that just failed, so none of them gets to say done.
+      for (const pending of pendingUploads) this._finish(pending.t, 'error', e.message);
       folder.lastError = e.message; this.store.log('error', `Sync failed for "${folder.name}"`, e.message); this.store.save();
       throw e;
     }
@@ -182,7 +266,7 @@ class SyncEngine extends EventEmitter {
 
   async _upload(folder, local, remote) {
     const adapter = this.adapter();
-    const t = this._transfer({ kind: 'upload', folderId: folder.id, folderName: folder.name, relPath: local.relPath, size: local.size });
+    const t = this._transfer({ kind: 'upload', source: 'sync', folderId: folder.id, folderName: folder.name, relPath: local.relPath, size: local.size, phase: 'uploading to Telegram' });
     const temps = [];
     try {
       const pw = this.store.settings.encryption.enabled ? this.getEncryptionPassword() : null;
@@ -206,7 +290,10 @@ class SyncEngine extends EventEmitter {
         });
         sentBytes += part.length;
       }
-      this._finish(t, 'done');
+      // Bytes sent isn't done. The caller re-reads the channel and
+      // _verifyUpload settles the row against that listing.
+      t.progress = Math.min(t.progress || 0, 0.99); t.phase = 'checking Telegram'; this.emit('transfers', this.transfers);
+      return { t, relPath: local.relPath, fileId: meta.fileId, version: meta.version };
     } catch (e) { this._finish(t, 'error', e.message); throw e; }
     finally { for (const f of temps) fsp.unlink(f).catch(() => {}); }
   }
@@ -216,7 +303,7 @@ class SyncEngine extends EventEmitter {
     const relPath = asRelPath || remote.relPath;
     const check = validateParts(remote.parts.map((p) => ({ index: p.index, length: p.length })), remote.encrypted ? null : remote.size);
     if (!check.ok && remote.size > 0) throw new Error(`Can't download ${remote.relPath}: ${check.reason}.`);
-    const t = this._transfer({ kind: 'download', folderId: folder.id, folderName: folder.name, relPath, size: remote.size });
+    const t = this._transfer({ kind: 'download', source: 'sync', folderId: folder.id, folderName: folder.name, relPath, size: remote.size });
     try {
       const buffers = []; let got = 0;
       for (const part of [...remote.parts].sort((a, b) => a.index - b.index)) {
@@ -285,8 +372,15 @@ class SyncEngine extends EventEmitter {
       if (isEncrypted(buf)) { const pw=this.getEncryptionPassword(); if(!pw) throw new Error('This file is encrypted. Enter the encryption password in Settings first.'); buf = decryptBuffer(buf, pw); }
       const tmp = path.join(this.cacheDir, `restore-${crypto.randomUUID()}`);
       await fsp.writeFile(tmp, buf);
-      try { await this._upload(folder, { relPath: e.relPath, absPath: tmp, size: buf.length, mtimeMs: e.mtimeMs, hash: e.hash }, e); }
+      let pending;
+      try { pending = await this._upload(folder, { relPath: e.relPath, absPath: tmp, size: buf.length, mtimeMs: e.mtimeMs, hash: e.hash }, e); }
       finally { fsp.unlink(tmp).catch(()=>{}); }
+      // Same rule as every upload: the listing proves it, and the bin
+      // row only goes once the file is really back.
+      let listing;
+      try { listing = await this._listing(folder); }
+      catch (err) { this._finish(pending.t, 'error', err.message); throw err; }
+      if (!this._verifyUpload(pending, listing)) throw new Error(pending.t.error);
       this.store.data.bin = this.store.data.bin.filter((x) => x.id !== id);
       this.store.log('bin', `Restored ${e.relPath}`, folder.name); this.store.save();
       return { restored: e.relPath };
@@ -306,6 +400,7 @@ class SyncEngine extends EventEmitter {
     const adapter = this.adapter();
     await adapter.sendMarker(e.channelId, { relPath: e.relPath, size: e.size, mtimeMs: e.mtimeMs, fileId: e.fileId, version: e.version, forever: true });
     await adapter.deleteMessages(e.channelId, (e.parts || []).map((p) => p.messageId));
+    if (this.onChannelDirty) this.onChannelDirty(e.channelId); // next read reconciles the deletion
     this.store.data.bin = this.store.data.bin.filter((x) => x.id !== id);
     this.store.log('bin', `Deleted ${e.relPath} forever`); this.store.save();
   }

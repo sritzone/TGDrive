@@ -10,7 +10,7 @@ that'll find problems fastest.
 
 ## Already verified
 
-`npm test` runs 68 tests, all passing, and `npm run check` syntax-checks
+`npm test` runs 95 tests, all passing, and `npm run check` syntax-checks
 every JavaScript file.
 
 - Recycle Bin rules: real files go in, empty files, `~$` lock files,
@@ -96,6 +96,7 @@ misbehaves after an update, `loginWithQr` in
 - [ ] Private channels you already had appear as folders. **No chat, group or Saved Messages appears anywhere.**
 - [ ] A private channel made on the phone shows up after a sync, and a file dropped into it from the phone is visible.
 - [ ] **Phone media, Safi's 2026-12-21 screenshots.** A folder of videos sent through Telegram shows `.mp4` names with video icons in Explorer (never `file-4`), a captioned video keeps its title, phone photos appear as `.jpg` and open, and the file count and size are the same on the Drive page, the folder row, and after pressing Sync — sync used to zero a folder like this. Delete one phone video in Explorer: it goes to the Recycle Bin and stays gone after a refresh, and restoring it doesn't leave two copies.
+- [ ] **A big video folder opens in seconds, then instantly.** Open the 69-video folder fresh: icons should fill in over a few seconds, not crawl for minutes, and Task Manager shouldn't show a gigabyte arriving — a thumbnail now costs a few 512 KB blocks per video. Close it, reopen it, and also reopen after restarting TGDrive: the second open should come from the disk cache. Play one video and seek near the end; seeking shouldn't restart a whole download. Then Clear read cache in Settings and confirm the next open is slow-ish again, which proves the cache was doing the work. The Log should also stay free of the old `symlinks not supported` error at mount.
 - [ ] **This PC shows a size for Z:.** Used space matches the Drive page, free space reads about 1 TB, and copying a big file moves the used figure within a minute (rclone caches it for `--dir-cache-time`, 30s). The WebDAV side is unit-tested; WinFsp's rendering of it is not.
 - [ ] **A cold start doesn't hang.** With the network unplugged, TGDrive still opens with the cached folders and counts and says it couldn't reach Telegram. On a slow connection the Drive page shows "Connecting…" then "Loading folders n/m", the window stays usable throughout, and a Telegram that never answers produces an error within about 30 seconds instead of a frozen app.
 
@@ -222,3 +223,46 @@ one, and a Telegram flood wait defers the pin quietly instead of
 erroring. Other computers read the latest index message, so a late pin
 loses nothing, and the remembered pin finishes on a timer or the next
 refresh.
+
+## The "nothing loads, nothing syncs" round (2026-12-21)
+
+The cause was one line: the timeout helper called `.next()` on a
+GramJS `RequestIter`, which doesn't have one — only
+`[Symbol.asyncIterator]()` hands you the iterator. Every dialog scan
+and channel read threw, and sync reduced the wreckage to "Sync
+finished." Tests now keep the real GramJS shape. On Windows, in order:
+
+1. Launch: folders and counts appear, the loading pill clears, and
+   there's no red "Telegram didn't load properly" card.
+2. Put a small file in a synced local folder, press Sync now. The
+   toast should say "1 uploaded", the file should appear in the
+   Telegram channel, and a second sync should say everything was
+   already up to date. The Log shows each folder's plan
+   (`N file(s) here, M on Telegram — …`); if anything fails, send
+   those lines plus the error lines under them.
+3. Delete a throwaway channel in Telegram, press Sync now: its
+   folder should leave the list, with a Log line saying so.
+4. Settings → Save index to Telegram now: the toast names the
+   revision and whether the pin actually happened or Telegram asked
+   us to wait.
+5. Remove forever on an empty test folder: the channel should
+   disappear from Telegram. If Telegram refuses, TGDrive offers
+   "Forget it for good" instead, and the folder must not reappear
+   after a refresh or on another computer.
+
+## Connection that stays (2026-12-21)
+
+One GramJS client now lives for the whole app run, with its own ping
+and reconnect left alone, and channel reads ask only for messages
+newer than the last one TGDrive holds. Manual Sync now, a
+delete/edit update, and a daily pass per folder are the full
+reconciles, because incremental reads can't see deletions.
+
+On Windows, in order: start TGDrive with wifi off — the cached
+folders and drive should appear, with a quiet Reconnecting pill and
+no empty page. Turn wifi on and don't touch anything; the pill
+should clear by itself and counts should catch up. Drop wifi while
+a video folder is open in Explorer, then restore it — the drive
+letter must not blink or demand a remount. Last, sleep the PC for
+ten minutes and wake it: TGDrive should reconnect without a restart.
+Sleep/wake especially can't be proven anywhere else.

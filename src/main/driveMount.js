@@ -127,8 +127,16 @@ function rcloneArgs({ letter, settings, cacheDir }) {
   // No --network-mode: rclone mounts a fixed local drive by default,
   // so Explorer puts TGDrive with Devices and drives.
   const args = ['mount', 'tgdrive:', letter, '--volname', 'TGDrive',
-    '--dir-cache-time', '30s', '--poll-interval', '0', '--buffer-size', '32M',
-    '--vfs-read-chunk-size', '32M', '--transfers', String(settings.parallelTransfers || 2),
+    '--dir-cache-time', '30s', '--poll-interval', '0', '--buffer-size', '8M',
+    // rclone turns even a thumbnail's tiny seek into a whole read
+    // chunk, so the old 32M here meant Explorer asking TGDrive for
+    // 32 MB of every video just to draw its icon. Starting at one
+    // cache block and letting sequential reads double up to 32M
+    // gives thumbnails their small answer and playback its big one.
+    // The 30s dir cache stays: listings come from TGDrive's memory
+    // in milliseconds, and a stale folder list is the worse bug.
+    '--vfs-read-chunk-size', '512k', '--vfs-read-chunk-size-limit', '32M',
+    '--transfers', String(settings.parallelTransfers || 2),
     // Our WebDAV answers a PUT only after Telegram has the file, so
     // a big upload is one long quiet request. rclone's default
     // five-minute I/O timeout would abort it and retry from zero.
@@ -146,6 +154,23 @@ function rcloneArgs({ letter, settings, cacheDir }) {
   }
   if (settings.uploadLimitKBps) args.push('--bwlimit', `${settings.uploadLimitKBps}k`);
   return args;
+}
+
+/** The one rclone line that isn't a problem. rclone checks the root
+ *  for symlinks at every mount, WebDAV hasn't got any, and it logs
+ *  "ERROR : symlinks not supported without the --links flag: /" —
+ *  which landed in Safi's Log as an error on every single start.
+ *  Filtering that exact line is safer than passing --links, because
+ *  --links doesn't silence a check; it changes behaviour, teaching
+ *  rclone to translate symlinks into .rclonelink files on a drive
+ *  that has no symlinks to translate. Everything else rclone calls
+ *  an error still reaches the Log, line by line — the old code
+ *  logged whole stderr chunks, so one real error could arrive glued
+ *  to its neighbours. */
+const HARMLESS_RCLONE = /symlinks not supported without the --links flag/i;
+function rcloneErrorLines(text) {
+  return String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    .filter((line) => /ERROR|FATAL/i.test(line) && !HARMLESS_RCLONE.test(line));
 }
 
 class DriveMount {
@@ -519,13 +544,14 @@ class DriveMount {
       let tail = '';
       this.proc.stderr.on('data', (c) => {
         tail = (tail + c.toString()).slice(-4000);
-        const line = c.toString().trim();
-        if (/ERROR|FATAL/i.test(line)) this.store.log('error', 'rclone reported a problem', line.slice(0, 500));
+        for (const line of rcloneErrorLines(c.toString())) this.store.log('error', 'rclone reported a problem', line.slice(0, 500));
       });
       this.proc.on('error', (e) => { this.store.log('error', 'rclone couldn\'t start', e.message); });
       this.proc.on('exit', (code) => {
         const was = this.letter; const expected = this._unmounting;
         this.proc = null; this.letter = null; this._unmounting = false;
+        // rclone gone, expected or not: no drive copy is still moving.
+        if (this.webdav.interruptTransfers) this.webdav.interruptTransfers(expected ? 'The drive was unmounted before this copy finished.' : 'The drive stopped before this copy finished. Mount again and copy it once more.');
         this._writeMountState({ pid: null }); // this child is accounted for
         if (!expected && was) {
           this.error = code ? `The drive stopped (rclone exit ${code}). The Log page has the details.` : this.error;
@@ -623,4 +649,4 @@ class DriveMount {
     return { mounted: !!this.proc, notice: this.notice };
   }
 }
-module.exports = { DriveMount, detect, rcloneArgs, takenLetters, RCLONE_URL, WINFSP_URL };
+module.exports = { DriveMount, detect, rcloneArgs, takenLetters, RCLONE_URL, WINFSP_URL, rcloneErrorLines };
